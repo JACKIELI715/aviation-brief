@@ -1455,6 +1455,29 @@ def get_notams(icao, force=False):
 
 _fir_cache = {}   # {fir: (timestamp, {fir, active})}
 
+# 机场 → 所属情报区（粘贴 PIB 时只保留起降场所在的区域通告）
+_FIR_BY_PREFIX = {
+    'ZB': 'ZBPE', 'ZG': 'ZGZU', 'ZH': 'ZHWH', 'ZJ': 'ZJSA', 'ZK': 'ZKKP',
+    'ZL': 'ZLHW', 'ZP': 'ZPKM', 'ZS': 'ZSHA', 'ZU': 'ZUUU', 'ZW': 'ZWUQ',
+    'ZY': 'ZYSH', 'VH': 'VHHK', 'VM': 'VHHK', 'RC': 'RCTP', 'RJ': 'RJJJ',
+    'RO': 'RJJJ', 'RK': 'RKRR', 'WS': 'WSJC', 'WM': 'WMFC', 'WI': 'WIIF',
+    'WB': 'WBFC', 'VT': 'VTBB', 'VL': 'VLVT', 'VD': 'VDPF', 'VV': 'VVHN',
+    'RP': 'RPLL', 'AY': 'AYPY', 'PG': 'PGUM', 'NZ': 'NZZO',
+}
+_FIR_OVERRIDE = {
+    'VVTS': 'VVTS', 'VVCR': 'VVTS', 'VVPQ': 'VVTS', 'VVDN': 'VVDN',
+}
+
+def airport_fir(icao):
+    """机场代码 → 所属情报区；未知返回空串。"""
+    code = (icao or '').upper()
+    if code in _FIR_OVERRIDE:
+        return _FIR_OVERRIDE[code]
+    fir = _FIR_BY_PREFIX.get(code[:2], '')
+    if not fir and code[:1] == 'Y':
+        fir = 'YBBB'                      # 澳大利亚/巴布亚新几内亚方向
+    return fir
+
 def fir_of_notams(nd):
     """从机场通告的 Q) 前缀推导所属 FIR（取出现次数最多者）。"""
     from collections import Counter
@@ -1692,6 +1715,12 @@ def build_brief(params):
         _valid = [n for n in _lst if not n.get('expired') and not n.get('not_yet_effective')]
         if _valid:
             manual_firs[_code] = _valid
+    _manual_firs_present = bool(manual_firs)
+    # 粘贴 PIB 往往列出整条航路的十个情报区；只保留起降场所属的两个
+    if manual_firs:
+        _want = {c for c in (airport_fir(dep), airport_fir(arr)) if c}
+        if _want:
+            manual_firs = {k: v for k, v in manual_firs.items() if k in _want}
     dep_taf_paste = extract_taf_for(manual_taf_text, dep) if manual_taf_text.strip() else ''
     arr_taf_paste = extract_taf_for(manual_taf_text, arr) if manual_taf_text.strip() else ''
     skip_dep_notam = bool(manual_notams.get(dep))
@@ -1843,10 +1872,13 @@ def build_brief(params):
             # 只保留有需要关注条目的区域，避免整份 PIB 的十个情报区全铺开
             if shown == 0:
                 continue
-            nd['source_warning'] = (f'区域通告（{code}）：来自粘贴内容（{len(lst)}条），'
-                                    f'未在线获取')
+            nd['source_warning'] = (f'区域通告（{code}，起降场所属情报区）：来自粘贴内容'
+                                    f'（{len(lst)}条），未在线获取')
             fds.append(nd)
         result['fir_notams'] = fds
+    elif _manual_firs_present:
+        # 粘贴内容已覆盖区域通告，只是起降场所在 FIR 无有效条目 → 不再在线获取
+        result['fir_notams'] = []
     else:
         try:
             result['fir_notams'] = collect_fir_notams(
