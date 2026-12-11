@@ -8,6 +8,7 @@ import html
 import os
 import io
 import ssl
+import math
 import time
 import urllib.request
 import urllib.error
@@ -426,14 +427,14 @@ def taf_icao_of(raw):
 
 def parse_taf_issue(raw_taf):
     """Extract ISSUE time from raw TAF text."""
-    m = re.search(r'TAF\s+\w+\s+(\d{6})Z', raw_taf)
+    m = re.search(r'TAF\s+(?:(?:AMD|COR)\s+)?[A-Z]{4}\s+(\d{6})Z', raw_taf)
     if m:
         return m.group(1) + 'Z'
     return None
 
 def parse_taf_valid(raw_taf):
     """Extract VALID period from raw TAF text."""
-    m = re.search(r'TAF\s+\w+\s+\d{6}Z\s+(\d{4}/\d{4})', raw_taf)
+    m = re.search(r'TAF\s+(?:(?:AMD|COR)\s+)?[A-Z]{4}\s+\d{6}Z\s+(\d{4}/\d{4})', raw_taf)
     if m:
         return m.group(1)
     return None
@@ -442,7 +443,7 @@ def parse_taf_groups(raw_taf):
     """Extract BASE, TEMPO, BECMG, FM, PROB groups."""
     groups = {'BASE': '', 'TEMPO': [], 'BECMG': [], 'FM': [], 'PROB': []}
     # Remove TAF header line
-    body = re.sub(r'^TAF\s+\w+\s+\d{6}Z\s+\d{4}/\d{4}\s*', '', raw_taf.strip())
+    body = re.sub(r'^TAF\s+(?:(?:AMD|COR)\s+)?[A-Z]{4}\s+\d{6}Z\s+\d{4}/\d{4}\s*', '', raw_taf.strip().rstrip('='))
     # Remove TX/TN
     body = re.sub(r'TX\d{2}/\d{4}Z\s*', '', body)
     body = re.sub(r'TN\d{2}/\d{4}Z\s*', '', body)
@@ -725,6 +726,10 @@ def classify_notam(notam, fw_start=None, fw_end=None):
     if re.search(r'\bILS\b|\bLOC\b|\bDME\b|\bNDB\b|\bVOR\b|\bLDA\b', desc) and re.search(
             r'U/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|ON TEST|DO NOT USE|不提供使用|停用|测试|禁止使用', desc):
         return 'MED'
+    # MED: 下滑台/GP/GS 不可用（常与 ILS 同写，但不能因无 ILS 字样而漏判）
+    if re.search(r'\bGP\b|GLIDE\s*(?:PATH|SLOPE)|下滑', desc) and re.search(
+            r'U/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|不工作|不可用|停用', desc):
+        return 'MED'
     if re.search(r'APCH LGT.*DOWNGRADE|DOWNGRADE TO CAT', desc):
         return 'MED'
     if re.search(r'(SID|STAR|IAC|PROCEDURE).*?(U/S|停用)', desc):
@@ -734,38 +739,52 @@ def classify_notam(notam, fw_start=None, fw_end=None):
     if re.search(r'TAKEOFF MINIMUMS', desc) and re.search(r'CRANE|OBST', desc):
         return 'MED'
 
-    # MED: taxiway full closure (EN)
-    if re.search(r'TWY\s+\w+\s+CLSD(?!\s+ONLY|\s+BTN.*ONLY|\s+(?:EAST|WEST|NORTH|SOUTH)\s+OF\b)', desc):
+    # MED: 跑道关闭（兼容 RWY04R/22L CLSD 无空格写法）
+    if re.search(r'\b(?:RWY|RUNWAY)\s*[\dRLC]{1,3}(?:\s*/\s*[\dRLC]{1,3})?\s+(?:CLSD|CLOSED)', desc):
         return 'MED'
-    if re.search(r'TWY\s+\w+.*\bCLSD\b', desc) and 'ONLY AVBL' not in desc:
-        # 部分关闭(顺序无关): CLSD BTN X AND Y / CLSD EAST OF X / BTN X, TWY Y CLSD
-        if re.search(r'(?:BTN|FM|TIL|BETWEEN|(?:EAST|WEST|NORTH|SOUTH)\s+OF)', desc):
+    # ── 灯光类通告：跑道灯光/助航设施不可用 → MED；滑行道灯光关闭 → GND CHECK（非关闭类）──
+    # 注意：障碍灯（OBST LGT）不在此处理，仍归 LOW
+    if re.search(r'\bLGT\b|\bLIGHTS?\b|LIGHTING|灯', desc) and \
+       re.search(r'CLSD|CLOSED|U/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|不工作|关闭|停用|不可用', desc) and \
+       not re.search(r'OBST\s*LGT|障碍灯', desc):
+        if re.search(r'\b(?:RWY|RUNWAY)|跑道', desc):
+            return 'MED'
+        if re.search(r'\b(?:TWY|TXL)\b|滑行道|CENT(?:ER|RE)\s*LINE|EDGE\s*(?:LINE\s+)?LIGHTS?|STOP\s*BAR|中线灯|边灯|停止排灯', desc):
             return 'GND CHECK'
+    # MED: 清单式滑行道通告（多条目逐条关闭）
+    if re.search(r'(?:^|\s)\d{1,2}[.)]\s*TWY', desc) and re.search(r'\bCLSD\b|\bCLOSED\b', desc):
         return 'MED'
-    # GND CHECK: list-style taxiway/taxilane closures
+    # 翼展/机型限制在滑行道关闭规则之后判定（关闭优先 MED）
+    # MED: 滑行道关闭（整条或区段/部分关闭，只要“关闭”就 MED）
+    if re.search(r'TWY\s+\w+.*\bCLSD\b', desc) and 'ONLY AVBL' not in desc:
+        return 'MED'
+    # MED: list-style taxiway/taxilane closures
     # (EN: "TWY CLSD DUE TO WIP DETAIL AS FLW: -TWY K BTN TWY D AND TWY J4 -TWY J3")
     if re.search(r'\b(?:TWY|TXL)\s+CLSD\b', desc):
-        return 'GND CHECK'
-    # GND CHECK: partial taxiway closure (EN: "THE PARTIAL CLOSURE OF TWY C AND TWY K")
+        return 'MED'
+    # MED: partial taxiway closure (EN: "THE PARTIAL CLOSURE OF TWY C AND TWY K")
     if re.search(r'(?:PARTIAL\s+)?CLOSURE OF TWY', desc):
-        return 'GND CHECK'
+        return 'MED'
     # MED: taxiway closure (CN) — 名称在前 "B滑行道关闭" / "Q11滑道关闭"
     if re.search(r'[A-Z0-9]{1,5}\s*滑行道\s*(?:关闭|不可用|CLSD|停止使用)', desc):
         return 'MED'
-    if re.search(r'[A-Z0-9]{1,5}\s*滑\s*(?:关闭|不可用|CLSD)', desc):
+    if re.search(r'[A-Z0-9]{1,5}\s*滑(?:行道|道)?\s*(?:关闭|不可用|CLSD|停止使用)', desc):
         return 'MED'
-    # MED: taxiway closure (CN) — "关闭X滑与Y滑之间的Z滑行道/Z滑" = Z整段关闭
-    # (与英文 TWY Z CLSD BTN X AND Y → MED 保持一致)
+    # MED: taxiway segment closure (CN) — "关闭X滑与Y滑之间的Z滑行道/Z滑"
     if re.search(r'关闭.{1,15}滑与.{1,15}滑之间的\s*\S{1,6}滑', desc):
         return 'MED'
     # MED: taxiway closure (CN) — "关闭S1滑行道"
     if re.search(r'关闭\s*\S{1,6}滑行道', desc):
         return 'MED'
-    # GND CHECK: taxiway partial closure (CN) — "关闭Q滑以东的J43滑"
+    # MED: taxiway segment closure (CN) — "关闭Q滑以东的J43滑"
     if '关闭' in desc and re.search(r'\S{1,6}滑\b', desc):
-        return 'GND CHECK'
-    # GND CHECK: intersections closed (EN) — "INT C3, P3 CLSD"
+        return 'MED'
+    # MED: intersections closed (EN) — "INT C3, P3 CLSD"
     if re.search(r'\bINT\s+[\w,\s]+CLSD', desc):
+        return 'MED'
+    # GND CHECK: 翼展/机型限制（非关闭类，不论阈值大小，含仅超大型机受限）
+    if re.search(r'WING\s*SPAN', desc) and re.search(r'\d{1,2}\s*M', desc) and \
+       re.search(r'MAX(?:IMUM)?|UP TO|NOT MORE THAN|LESS THAN|ONLY|不得|限制', desc):
         return 'GND CHECK'
 
     # MED: performance/procedure affecting obstacles with SPECIFIC impact
@@ -800,12 +819,6 @@ def classify_notam(notam, fw_start=None, fw_end=None):
     if re.search(r'机位关闭', desc):
         return 'LOW'
 
-    # LOW: wingspan limits
-    if re.search(r'WING\s*SPAN.*NOT\s*MORE\s*THAN\s*(\d+)', desc):
-        limit = int(re.search(r'WING\s*SPAN.*NOT\s*MORE\s*THAN\s*(\d+)', desc).group(1))
-        if limit <= 65:
-            return 'LOW'
-
     # LOW: generic obstacles (EN+CN)
     if any(kw in desc for kw in ['OBST', 'CRANE', 'OBSTACLE', 'WIND TURBINE']):
         return 'LOW'
@@ -838,6 +851,61 @@ def classify_notam_list(notams, fw_start=None, fw_end=None):
             res[cat_map[cat]].append(nn)
     return res
 
+# ── 区域(FIR)通告分级：只保留对航段真正有影响的项 ──
+# HIGH 只给「可能落不了地 / 起降程序被迫大改」的情形：
+#   禁止类区域（禁区/限制区/ADIZ）| 垂直范围覆盖运行高度 | 覆盖起降场或进离场走廊
+# MED 给「需要关注、可能要报备或绕飞」的情形：临时报告区/安保要求、无人机活动、
+#   仅航路中段的禁止区、空域受限需改航
+# LOW：区域导航台失效、一般航段关闭等（机场级仍按原逻辑判 MED）
+FIR_ALERT_RE = re.compile(r'PROHIBITED AREA|RESTRICTED AREA|NO-FLY|FORBIDDEN TO FLY|'
+                          r'AIR DEFENCE IDENTIFICATION|ADIZ|限制区|禁飞|防空识别', re.I)
+FIR_REPORT_RE = re.compile(r'REPORTING ZONE|SECURITY|SHALL REPORT|报告区|安保', re.I)
+FIR_UAV_RE = re.compile(r'\bUAV\b|\bUAS\b|UA ACT|DRONE|UNMANNED|BALLOON|无人机|气球', re.I)
+FIR_REROUTE_RE = re.compile(r'AIRSPACE RESTRICTION|REROUTE|REROUTED|改航', re.I)
+
+def fir_notam_level(n):
+    """按“对本航段的实际影响”定级；几何信息由 collect_fir_notams 预先算好。"""
+    desc = (n.get('desc') or '')
+    q = (n.get('q_code') or '').upper()[:5]
+    term = n.get('term_nm')          # 到最近起降场的距离(NM)
+    covers = n.get('covers') or []
+    lo, hi = n.get('q_lower'), n.get('q_upper')
+    if lo is None and re.search(r'(SFC|GND)\s*-\s*UNL', desc, re.I):
+        lo, hi = 0, 999
+    # 垂直范围是否与运行高度(0–15000ft)重叠
+    op_alt = (lo is None) or (lo <= 150 and (hi is None or hi >= 5))
+    terminal = bool(covers) or (term is not None and term <= DRONE_MED_NM)
+
+    if FIR_ALERT_RE.search(desc) or q in {'QRPCA', 'QRTCA', 'QRACA'}:
+        return 'HIGH' if (op_alt and terminal) else 'MED'
+    if FIR_REPORT_RE.search(desc) or q == 'QRDCA':
+        return 'MED'
+    if FIR_UAV_RE.search(desc) or q in {'QWULW', 'QWALW', 'QWMLW'}:
+        # 无人机/气球活动区：只在起降场周边（≤DRONE_MED_NM）或覆盖起降场、
+        # 且高度涉及运行高度时才 MED；远离机场的一律 LOW，避免条条都 MED
+        return 'MED' if (terminal and op_alt) else 'LOW'
+    if q == 'QARCH' or FIR_REROUTE_RE.search(desc):
+        return 'MED'
+    return 'LOW'
+
+def classify_fir_notams(notams, fw_start=None, fw_end=None):
+    """区域通告专用分类：不沿用机场级分级（导航台失效等在本场才重要）。"""
+    res = {'active': [], 'high': [], 'med': [], 'gnd_check': [], 'check_time': [],
+           'low': [], 'folded': []}
+    for n in notams:
+        nn = dict(n)
+        time_irr = bool(fw_start is not None and fw_end is not None
+                        and not notam_overlaps_flight(nn, fw_start, fw_end))
+        nn['timeIrrelevant'] = time_irr
+        lvl = fir_notam_level(nn)
+        nn['cat'] = lvl
+        res['active'].append(nn)
+        if time_irr:
+            res['folded'].append(nn)
+        else:
+            res[{'HIGH': 'high', 'MED': 'med', 'LOW': 'low'}[lvl]].append(nn)
+    return res
+
 def check_notam_future(effective_str, notam_id=None):
     """Check if NOTAM effective date is in the future (not yet active). Series-aware."""
     if not effective_str:
@@ -865,18 +933,22 @@ def parse_jep_notams(text):
     result = {}
     unrecognized = []
     header_re = re.compile(
-        r'^\(?\*{0,2}\)?\s*([A-Z]{4})\s+([A-Z]\d{3,4}/\d{2})\s+'
-        r'(\d{12})\s*-\s*(\d{12}|\(永久\))'
+        r'^[（(]?[*＊]{0,2}[）)]?\s*((?:[A-Z]{4}\s+)+)([A-Z]\d{3,4}/\d{2})\s+'
+        r'(\d{12})\s*-\s*(\d{12}|[（(]永久[）)]|等待下一步通知)'
     )
     divider_re = re.compile(r'^(?:-{5,}|\*{4}).*')
+    # 公司 PIB 的页眉/页脚行，不属于通告正文
+    meta_re = re.compile(r'^(?:飞行前航行通告|航线[:：]|顺序[:：]|情报区[:：]|备降场[:：]|'
+                         r'其它机场[:：]|说明[:：]|PIB备注[:：]|SOCX?$)')
     current = None
 
     def flush():
         nonlocal current
         if current:
-            icao, nid, start_s, end_s, desc_lines = current
+            codes, nid, start_s, end_s, desc_lines = current
             desc = re.sub(r'\s+', ' ', ' '.join(desc_lines)).strip()
-            if end_s == '(永久)' or (end_s and end_s[:4] == '2999'):
+            desc = re.sub(r'^[（(]大约[）)]\s*', '', desc)
+            if end_s in ('(永久)', '等待下一步通知') or (end_s and end_s[:4] == '2999'):
                 expires = 'PERMANENT'
             elif end_s:
                 expires = f'{end_s[:4]}-{end_s[4:6]}-{end_s[6:8]} {end_s[8:10]}:{end_s[10:12]} UTC'
@@ -885,13 +957,15 @@ def parse_jep_notams(text):
             eff = ''
             if start_s and start_s[:4] not in ('0000',):
                 eff = f'{start_s[:4]}-{start_s[4:6]}-{start_s[6:8]} {start_s[8:10]}:{start_s[10:12]} UTC'
-            result.setdefault(icao, []).append({
-                'id': nid, 'q_code': '', 'priority': '5',
-                'effective': eff, 'expires': expires, 'desc': desc,
-                'expired': check_notam_expired(expires, nid),
-                'not_yet_effective': check_notam_future(eff, nid),
-                'manual': True, 'jep': True,
-            })
+            # 一条通告可对应多个机场/情报区（公司 PIB 常见 "WIIF WMFC X1501/26"）
+            for icao in codes:
+                result.setdefault(icao, []).append({
+                    'id': nid, 'q_code': '', 'priority': '5',
+                    'effective': eff, 'expires': expires, 'desc': desc,
+                    'expired': check_notam_expired(expires, nid),
+                    'not_yet_effective': check_notam_future(eff, nid),
+                    'manual': True, 'jep': True,
+                })
         current = None
 
     for line in text.split('\n'):
@@ -899,9 +973,10 @@ def parse_jep_notams(text):
         m = header_re.match(s)
         if m:
             flush()
-            current = (m.group(1), m.group(2), m.group(3), m.group(4), [])
-        elif divider_re.match(s):
+            current = (m.group(1).split(), m.group(2), m.group(3), m.group(4), [])
+        elif divider_re.match(s) or meta_re.match(s):
             flush()
+            continue
         elif current is not None:
             current[4].append(line)
         elif len(re.sub(r'\s', '', s)) > 4:
@@ -1000,10 +1075,13 @@ def parse_manual_notams(text):
     Returns ({icao: [notam]}, [unrecognized], fmt) where fmt is 'icao' | 'jep' | 'mixed' | 'none'."""
     if not text or not text.strip():
         return {}, [], 'none'
+    # 网页复制常见全角括号/星号与括号内空格（（**）、(** )）→ 统一成 (**)
+    text = text.replace('（', '(').replace('）', ')').replace('＊', '*')
+    text = re.sub(r'[(\[]\s*\*{1,2}\s*[)\]]', '(**)', text)
     result = {}
     unrecognized = []
     jep_paras, icao_paras = [], []
-    jep_head = re.compile(r'^\(?\*{0,2}\)?\s*[A-Z]{4}\s+[A-Z]\d{3,4}/\d{2}\s+\d{12}\s*-\s*')
+    jep_head = re.compile(r'^[（(]?[*＊]{0,2}[）)]?\s*[A-Z]{4}\s+[A-Z]\d{3,4}/\d{2}\s+\d{12}\s*-\s*')
     for para in re.split(r'\n\s*\n', text):
         p = para.strip()
         if not p:
@@ -1035,6 +1113,16 @@ def merge_notam_data(base_nd, manual_list):
     combined = [n for n in combined if n['id'] not in manual_ids]
     combined.extend(manual_list)
     return classify_notam_list(combined)
+
+def extract_taf_for(text, icao):
+    """从公司气象格式（多条 METAR/TAF/SIGMET 混排）中提取指定机场的 TAF 报文。"""
+    if not text or not icao:
+        return ''
+    pat = re.compile(
+        r'(?:^|\n)\s*(?:\[\s*FT\s*\]\s*)?(TAF\s+(?:AMD\s+|COR\s+)?'
+        + re.escape(str(icao).upper()) + r'\b[\s\S]*?=)', re.I)
+    m = pat.search(text)
+    return re.sub(r'\s+', ' ', m.group(1)).strip() if m else ''
 
 def build_manual_taf(raw_text, target_utc_h, target_utc_m, date_str):
     """Build TAF result dict from manually pasted raw TAF text."""
@@ -1095,6 +1183,17 @@ def _notam_time_to_expires(s):
         return dt.strftime('%b %d, %Y %H:%M UTC')
     except Exception:
         return ''
+
+def nearest_airport_name(lat, lon, max_nm=60):
+    """最近机场中文名（用于给区域通告定位，如“深圳宝安”）。"""
+    if lat is None or lon is None:
+        return ''
+    best, best_d = '', max_nm
+    for icao, (alat, alon, name) in AIRPORTS.items():
+        d = dist_to_route_nm((lat, lon), (alat, alon), (alat, alon))
+        if d < best_d:
+            best, best_d = name, d
+    return best
 
 def fetch_notams_faa(icao):
     """Fetch NOTAMs from the FAA NOTAM Search API (covers intl airports).
@@ -1159,10 +1258,35 @@ def fetch_notams_faa(icao):
         if not nid:
             mid = re.search(r'([A-Z]\d{3,4}/\d{2})', raw)
             nid = mid.group(1) if mid else ''
+        # A) 归属地（机场或 FIR）、Q) 前缀（FIR 代码）、Q) 坐标 → 供区域通告推导/航路筛选使用
+        ma = re.search(r'\bA\)\s*([A-Z]{4})', raw)
+        mf = re.search(r'Q\)\s*([A-Z]{4})/', raw)
+        lat = lon = None
+        q_lower = q_upper = None
+        qline = re.search(r'Q\)[^\n]*', raw)
+        if qline:
+            qtxt = qline.group(0)
+            mc = re.search(r'(\d{2})(\d{2})([NS])(\d{3})(\d{2})([EW])', qtxt)
+            if mc:
+                lat = int(mc.group(1)) + int(mc.group(2)) / 60.0
+                if mc.group(3) == 'S':
+                    lat = -lat
+                lon = int(mc.group(4)) + int(mc.group(5)) / 60.0
+                if mc.group(6) == 'W':
+                    lon = -lon
+            # Q) 第 6/7 段为垂直范围（百英尺）：000/999
+            fld = qtxt.split('/')
+            if len(fld) >= 7 and fld[5].strip().isdigit() and fld[6].strip()[:3].isdigit():
+                q_lower, q_upper = int(fld[5]), int(fld[6][:3])
         out.append({
             'id': nid, 'q_code': q_code, 'priority': '5',
             'effective': eff, 'expires': exp, 'desc': desc,
             'expired': check_notam_expired(exp, nid) if exp else False,
+            'loc': ma.group(1) if ma else '',
+            'fir': mf.group(1) if mf else '',
+            'lat': lat, 'lon': lon,
+            'near': nearest_airport_name(lat, lon),
+            'q_lower': q_lower, 'q_upper': q_upper,
         })
     return out
 
@@ -1318,6 +1442,127 @@ def get_notams(icao, force=False):
 
     _notam_cache[icao] = (now, result)
     return result
+
+_fir_cache = {}   # {fir: (timestamp, {fir, active})}
+
+def fir_of_notams(nd):
+    """从机场通告的 Q) 前缀推导所属 FIR（取出现次数最多者）。"""
+    from collections import Counter
+    cnt = Counter((n.get('fir') or '').upper() for n in ((nd or {}).get('active') or []) if n.get('fir'))
+    return cnt.most_common(1)[0][0] if cnt else ''
+
+def get_fir_notams(fir, excl=None):
+    """取 FIR/区域通告（FAA 检索到 A) 为该 FIR 的通告），剔除已单列的机场通告。"""
+    now = datetime.now(timezone.utc)
+    key = (fir or '').upper()
+    if not key:
+        return None
+    if key in _fir_cache and (now - _fir_cache[key][0]).total_seconds() < 900:
+        return _fir_cache[key][1]
+    items = fetch_notams_faa(key) or []
+    excl = {c.upper() for c in (excl or set())}
+    kept = []
+    for n in items:
+        loc = (n.get('loc') or '').upper()
+        if loc in excl:                      # 机场通告已在起降场区块显示
+            continue
+        if loc and loc != key and (n.get('fir') or '').upper() != key:
+            continue                         # 邻区串入的通告
+        kept.append(n)
+    res = {'fir': key, 'active': [n for n in kept if not n.get('expired')]}
+    _fir_cache[key] = (now, res)
+    return res
+
+def dist_to_route_nm(p, a, b):
+    """点 p 到 a→b 直线航段的最近距离（海里，等距圆柱近似，适合中短程）。"""
+    lat0 = math.radians((a[0] + b[0]) / 2.0)
+
+    def xy(pt):
+        return (math.radians(pt[1]) * math.cos(lat0) * 3440.065,
+                math.radians(pt[0]) * 3440.065)
+
+    px, py = xy(p)
+    ax, ay = xy(a)
+    bx, by = xy(b)
+    dx, dy = bx - ax, by - ay
+    l2 = dx * dx + dy * dy
+    t = 0.0 if l2 == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+# 区域通告离起降航段的最大相关距离（海里）：只保留可能影响本航段的项
+FIR_ROUTE_NM = 200
+# 无人机/气球活动区：离起降场多近才按 MED 提示（超出按低影响不列）
+DRONE_MED_NM = 30
+
+def collect_fir_notams(dep_nd, arr_nd, dep, arr, dep_win, arr_win):
+    """起降机场 → 所属 FIR 区域通告；按航段距离筛选、按航班窗口分类，低影响不列出。"""
+    airports = {dep, arr}
+    jobs = []
+    for fir, win in ((fir_of_notams(dep_nd), dep_win), (fir_of_notams(arr_nd), arr_win)):
+        if not fir or fir in airports or fir in [j[0] for j in jobs]:
+            continue
+        jobs.append((fir, win))
+    if not jobs:
+        return []
+    ca, cb = resolve_coords(dep), resolve_coords(arr)
+    route = (ca, cb) if (ca and cb) else None
+    fetched = {}
+    with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
+        futs = {fir: ex.submit(get_fir_notams, fir, set(airports)) for fir, _ in jobs}
+        for fir, fu in futs.items():
+            try:
+                fetched[fir] = fu.result(timeout=45)
+            except Exception:
+                fetched[fir] = None
+    out = []
+    for fir, win in jobs:
+        fd = fetched.get(fir)
+        if not fd or not fd.get('active'):
+            continue
+        active = fd['active']
+        if route:
+            active = [n for n in active
+                      if n.get('lat') is None
+                      or dist_to_route_nm((n['lat'], n['lon']), route[0], route[1]) <= FIR_ROUTE_NM]
+        if not active:
+            continue
+        # 预先算好几何关系：到起降场的最近距离、圆形范围是否圈住起降场
+        for n in active:
+            if n.get('lat') is None:
+                continue
+            p = (n['lat'], n['lon'])
+            dd = dist_to_route_nm(p, ca, ca) if ca else None
+            da = dist_to_route_nm(p, cb, cb) if cb else None
+            vals = [v for v in (dd, da) if v is not None]
+            n['term_nm'] = min(vals) if vals else None
+            mr = re.search(r'RADIUS\s+OF\s+([\d.]+)\s*(KM|NM)', n.get('desc') or '', re.I)
+            if mr:
+                r_nm = float(mr.group(1)) / (1.852 if mr.group(2).upper() == 'KM' else 1.0)
+                n['covers'] = [ic for ic, v in ((dep, dd), (arr, da))
+                               if v is not None and v <= r_nm]
+        nd = classify_fir_notams(active, win[0], win[1])
+        nd['fir'] = fir
+        # 无人机/气球活动往往一次几十片 → 只留最近的 2 处，其余并入“未显示”计数
+        uav_re = FIR_UAV_RE
+        uav_q = {'QWULW', 'QWALW', 'QWMLW'}
+        uav = [n for n in nd['med']
+               if uav_re.search(n.get('desc') or '') or (n.get('q_code') or '')[:5] in uav_q]
+        merged = 0
+        if len(uav) > 2:
+            uav.sort(key=lambda x: (x.get('term_nm') is None, x.get('term_nm') or 999))
+            drop = {id(x) for x in uav[2:]}
+            nd['med'] = [n for n in nd['med'] if id(n) not in drop]
+            merged = len(drop)
+        nd['low'] = []          # 低影响不列，避免刷屏
+        shown = sum(len(nd.get(k) or []) for k in ('high', 'med', 'gnd_check', 'check_time'))
+        nd['hidden_low'] = len(active) - shown
+        nd['source_warning'] = (f'区域通告（{fir}）：按 {FIR_ROUTE_NM}NM 航段范围筛选，'
+                                f'只列限制区/报告区/空域限制等，导航台与一般航路通告计为低影响'
+                                f'（{nd["hidden_low"]} 条未显示'
+                                + (f'，其中无人机活动区同类合并 {merged} 处' if merged else '') + '）')
+        out.append(nd)
+    return out
+
 
 def _cached_icaos():
     """ICAO codes currently present in notam_cache.json."""
@@ -1483,20 +1728,37 @@ def build_brief(params):
 
     # TAF override — 粘贴的TAF按其ICAO归属到出发/到达场（缺省归到达场）
     if manual_taf_text.strip():
-        m_icao = taf_icao_of(manual_taf_text)
-        to_dep = (m_icao == dep and dep != arr)
-        t_key = 'dep_taf' if to_dep else 'taf'
-        t_args = ((dep_taf_utc_h, dep_taf_utc_m, dep_taf_utc_date)
-                  if to_dep else (taf_utc_h, taf_utc_m, taf_utc_date))
-        cur = result.get(t_key)
-        if taf_mode == 'manual':
-            result[t_key] = build_manual_taf(manual_taf_text, *t_args)
-            if dep != arr:
-                other = 'taf' if to_dep else 'dep_taf'
-                result[other] = {'error': 'NO_TAF', 'message': '手动模式：此机场未粘贴TAF'}
-        elif taf_mode == 'auto' and ((not cur) or cur.get('error')):
-            # Auto mode: manual paste as fallback when online TAF fails
-            result[t_key] = build_manual_taf(manual_taf_text, *t_args)
+        # 公司气象格式常把起降场 TAF 与大量备降场/情报区报文混在一起 → 按机场提取
+        md = extract_taf_for(manual_taf_text, dep)
+        ma = extract_taf_for(manual_taf_text, arr)
+        if md or ma:
+            slots = [('dep_taf', md, (dep_taf_utc_h, dep_taf_utc_m, dep_taf_utc_date))]
+            if arr != dep:
+                slots.append(('taf', ma, (taf_utc_h, taf_utc_m, taf_utc_date)))
+            else:
+                slots = [('taf', md or ma, (taf_utc_h, taf_utc_m, taf_utc_date))]
+            for t_key, raw_t, t_args in slots:
+                cur = result.get(t_key)
+                if taf_mode == 'manual':
+                    result[t_key] = (build_manual_taf(raw_t, *t_args) if raw_t
+                                     else {'error': 'NO_TAF',
+                                           'message': '手动模式：粘贴内容中没有该机场 TAF'})
+                elif ((not cur) or cur.get('error')) and raw_t:
+                    result[t_key] = build_manual_taf(raw_t, *t_args)
+        else:
+            m_icao = taf_icao_of(manual_taf_text)
+            to_dep = (m_icao == dep and dep != arr)
+            t_key = 'dep_taf' if to_dep else 'taf'
+            t_args = ((dep_taf_utc_h, dep_taf_utc_m, dep_taf_utc_date)
+                      if to_dep else (taf_utc_h, taf_utc_m, taf_utc_date))
+            cur = result.get(t_key)
+            if taf_mode == 'manual':
+                result[t_key] = build_manual_taf(manual_taf_text, *t_args)
+                if dep != arr:
+                    other = 'taf' if to_dep else 'dep_taf'
+                    result[other] = {'error': 'NO_TAF', 'message': '手动模式：此机场未粘贴TAF'}
+            elif taf_mode == 'auto' and ((not cur) or cur.get('error')):
+                result[t_key] = build_manual_taf(manual_taf_text, *t_args)
 
     # NOTAM override
     if notam_mode in ('merge', 'manual'):
@@ -1538,6 +1800,14 @@ def build_brief(params):
                 re_nd['source_warning'] = nd['source_warning']
             result[key] = re_nd
 
+    # ── 区域(FIR)通告：由起降场通告的 Q) 前缀自动推导 FIR 并分类 ──
+    try:
+        result['fir_notams'] = collect_fir_notams(
+            result.get('dep_notam'), result.get('arr_notam'),
+            dep, arr, dep_win, arr_win)
+    except Exception:
+        result['fir_notams'] = []
+
     return result, 200
 
 # ══════════════════════════════════════════════════════════════════
@@ -1574,14 +1844,14 @@ AGENT_SYSTEM_PROMPT = """你是航空运行方向的 WX / TAF / NOTAM 判读智�
 3. 只输出一个 JSON 对象，不要多余文字，不要代码块围栏。
 
 【NOTAM 分级规则】
-- HIGH：跑道关闭/缩短、影响落地时段的关键导航设施失效（ILS/VOR/DME）、明确写明影响 RWY 的起飞性能或程序受限。
-- MED：跑道相关限制、滑行道/联络道整段关闭、导航设备不可用、鸟类活动、明确写明影响性能的障碍物。
-- GND CHECK：仅部分滑行道/联络道关闭或转弯方向受限（BTN/FM/TIL、部分关闭、INT 关闭）。表述要精炼且说明问题，例如「E↔J1 部分转弯方向受限」；你不知道实际滑行路线，不要臆断具体路线。
+- HIGH：跑道关闭/缩短且机场无其他可用跑道（若仍有平行跑道可用则按 MED）、影响落地时段的关键导航设施失效（ILS/VOR/DME）、明确写明影响 RWY 的起飞性能或程序受限。
+- MED：跑道相关限制、滑行道/联络道关闭（整条或区段/部分关闭，只要关闭即 MED）、导航设备不可用（含 ILS/LOC/GP 下滑台/DME/VOR 等）、跑道灯光或进近灯光不可用、鸟类活动、明确写明影响性能的障碍物。
+- GND CHECK：滑行道/联络道「非关闭类」限制：翼展/机型限制（不论阈值大小，含仅超大型机受限的情形）、转弯方向受限（TURN LEFT/RIGHT TO、不得左转/右转、仅限翼展）、滑行道中线灯/边灯/停止排灯关闭或失效（灯光不等于滑行道关闭）等；不包含任何关闭（关闭一律 MED）。表述要精炼且说明问题，例如「E↔J1 部分转弯方向受限」；你不知道实际滑行路线，不要臆断具体路线。
 - CHECK TIME：仅在特定时间窗口生效、且与本次航班时段相关的限制（如夜间关闭、按时段限用），提示机组核对时间。
-- LOW：机位/登机口关闭、翼展限制 ≤36m 或 ≤65m、未明写性能影响的障碍物/塔吊/施工/鸟情通报/设备测试等。
+- LOW：机位/登机口关闭、未明写性能影响的障碍物/塔吊/施工/鸟情通报/设备测试等。
 
 【必须遵守】
-- 凡对 C 类机型不构成运行影响的（机位关闭、翼展 ≤36m/≤65m、未明写性能影响的障碍物）一律判 LOW，且不要解释「C 类不受影响」这类原因。
+- 凡对 C 类机型不构成运行影响的（机位关闭、未明写性能影响的障碍物）一律判 LOW，且不要解释「C 类不受影响」这类原因。
 - LOW 也必须逐条给中文摘要（≤25 字），不得省略；内容再小也要把要点翻成中文。
 - 通告列表每行格式：编号|规则引擎参考等级|生效~失效|E)原文。参考等级仅供对照，明显判错时可改判。
 - HIGH / MED / GND CHECK / CHECK TIME / LOW 必须逐条输出判读，一条不漏；LOW 也要给中文摘要（≤20 字）。
@@ -1594,13 +1864,23 @@ AGENT_SYSTEM_PROMPT = """你是航空运行方向的 WX / TAF / NOTAM 判读智�
   · 整条滑行道/联络道关闭：「S1 关闭」「K 关闭」。
   · 交叉口关闭：INT A1 CLSD →「A1 交叉口关闭」；多个写「A1/A2 交叉口关闭」。
   · 机位（PARKING STAND / PRKG STAND / ACFT STAND / AIRCRAFT STAND）统一写成「停机位」：停机位 GT1/GT2 关闭；区间写「停机位 F32-F34」。
-  · 导航设施必须写识别码（VKL、LMN、POU、CEN 等），ILS/LOC 写跑道号，例：「LMN VOR/DME 不工作」「32L ILS 下滑台不工作」。
+  · 导航设施必须写识别码（VKL、LMN、POU、CEN 等），ILS/LOC 写跑道号，例：「LMN VOR/DME 不工作」「RWY32L ILS 下滑台不工作」。ILS GP PART RWY 32L OUT OF SERVICE →「RWY32L ILS 下滑台不工作」，GP=下滑台、PART=部分，跑道号不得省略。
   · TRIGGER NOTAM / AIP 修订：必须译出「改了什么」，不得只写「触发通告」。例：CHANGES TO WMKP AD 2.10, AD 2.12, AD 2.15 AND ADC/APDC/GMC →「AIP 修订 04/26 生效：WMKP 机场资料 2.10/2.12/2.15、机场图/停机位图/地面活动图更新」。
   · 无人机：UNMANNED ACFT / UAS / UAV / DRONE →「无人机活动」；BEYOND VISUAL LINE OF SIGHT / BVLOS →「无人机活动（超视距）」。不要写坐标。
   · 障碍灯失效：OBST LGT U/S →「障碍灯不工作（建筑/烟囱/输电塔）」，不得写成「临时障碍物」。
   · 机位设备：VISUAL-DOCKING-GUIDANCE-SYSTEM U/S →「VDGS 不可用」；涉及 TSAT →「TSAT 显示不可用（VDGS 故障）」。
   · 程序修订：ILS/LOC ... AMDT xx →「RWYxx 进近程序修订（AMDT xx）」；FAA 的 xxx DEPARTURE ... TRANSITION NA →「xxx 离场程序修订（过渡仅限 RNAV/GPS）」。
   · 障碍物数据：AMEND EXISTING ID / OBSTACLE DATASET 修订 →「障碍物信息更新（AIP 障碍物数据）」，不要写成新增塔吊。
+  · 清单式通告（编号 1./2./3. 多条）：必须逐条译出，禁止只写第一条或只写「X 关闭」。例：1.TWY B,D8,D9. 2.TWY C9,P CLSD BTN TWY C AND TWY D. 3.TWY D BTN TWY P AND TWY J. 4.TWY J WEST OF TWY D →「C9/P (C-D) 关闭；D (P-J) 关闭；J (D 以西) 关闭」。
+  · 翼展限制：FLW TWY ONLY AVBL FOR ACFT WITH WINGSPAN LESS THAN 65M →「仅翼展<65M 可用：B/D8/D9」；未关闭的不要写成「关闭」。
+  · 滑行道灯光：TWY T CL LGT CLSD DUE TO WIP →「T 中线灯关闭（施工）」；EDGE LINE LIGHTS →「边灯关闭」；不得写成「滑行道关闭」。
+  · 新跑道未启用：THE NEW RWY07/25 NOT IN USE, EXERCISE CAUTION… →「新跑道 07/25 未启用，起降注意」。
+  · 热滑/除冰程序：HOT TAXI/WARM-UP/DE-ICING… ADVISE THE CONTROLLER… →「热滑/暖机/除冰作业需提前告知管制」。
+  · 快速脱离要求：LANDING ACFT SHALL FULLY VACATE RWY VIA RAPID EXIT WITHIN 50S/70S →「落地后经快速脱离道尽快脱离（中型≤50s、重型≤70s）」。
+  · LVP 跑道变更：LVP IN FORCE 'RWY08L,08R,26L,26R' CHANGED TO 'RWY26L,26R' →「LVP 适用跑道改为 26L/26R」。
+  · 施工区域清单（WIP WI FLW AREA: 1. … 13.）：只写「施工区域（RWYxx 周边 N 处）」，不要罗列坐标。
+  · 移动障碍物：ADD NEW MOVING TEMPO OBSTACLE WITH RED/WHITE FLASHING LGT →「新增移动临时障碍物（红闪灯/白闪灯）」。
+  · 区域/FIR 通告（临时飞行控制区、限制区、报告区、航展表演空域）：写「性质 + 高度限制 + 例外」，例：A TEMPORARY FLYING CONTROL AREA ESTABLISHED DURING AIRSHOW ... AT 5,700M AND BELOW, EXCEPT AIR SHOW FLIGHTS →「航展飞行表演临时飞行控制区，5700M 及以下禁止进入（表演飞行除外）」；圆形禁区写「临时禁区 半径XNM GND-UNL，未经批准禁止进入」。
 - 摘要中不得出现 TWY / RWY / INT / CLSD / U/S / BTN / ACFT STAND 等英文词，一律写成中文；机位写「停机位」。
 - 不得直接输出英文原文充当摘要，也不得只写「VOR/DME 不工作」这类丢失设施信息的表述。
 
@@ -1614,12 +1894,18 @@ AGENT_SYSTEM_PROMPT = """你是航空运行方向的 WX / TAF / NOTAM 判读智�
 
 【结论】
 - risk 取 HIGH / MED / LOW（这是风险等级，不是放行结论）；不要输出 GO / NO-GO / MONITOR，也不要给出推迟、备降、取消等运行决策，放行与否由机组判断。
-- HIGH：存在影响起飞或落地的高风险项（如 WX 低于标准、关键导航失效、跑道关闭）；MED：有需关注项；LOW：无显著风险。
+- HIGH：存在影响起飞或落地的高风险项（如 WX 低于标准、关键导航失效、跑道关闭、禁区/限制区覆盖起降场且限制运行高度）；
+  MED：有需关注项（如临时报告区/安保报备、无人机活动区、仅航路中段的限制区、需改航的空域限制）；LOW：无显著风险，区域导航台失效等一般不计入。
 - headline 一句话说明主要风险来源，例如「WMKK 落地时段有 TEMPO 雷雨、能见度 5000m，落地风险高」；不要出现「建议推迟/备降/可正常执行」。
 - factors 列关键依据（≤7 条）；同类必须合并，不要一条通告一行：
+  · 优先级：起降机场地面/导航 > 区域限制区、禁区、临时报告区、安保/无人机活动 > 航路与区域导航台失效。区域导航台（VOR/NDB/DME）失效、一般航段关闭属低影响，不写进 factors。
+  · 若区域限制区/报告区标注「含起降场」，必须写进 factors，并点明覆盖哪个机场。
+  · 按机场归堆，禁止交叉：先把起飞机场（ZGGG）的条目连续写完，再写落地机场（WMKK），不要出现 ZGGG→WMKK→ZGGG 的来回切换。
+  · 每个机场的滑行道关闭必须单独占一条（如「WMKK 地面：滑行道关闭（L (F32-F34)、U3 (J04-J06)）」）；条数不足时先压缩 ZGGG 等其他条目，不得整段省略某机场的地面项。
   · 滑行道关闭合并为一行：「滑行道关闭（S1、N (T12-T13)、Q11 (Q-Q15)、V1 (T13 以北)、J43 (Q 以东)）」
   · 按机场分段：「WMKK：ILS 32L GP 不工作；地面：滑行道关闭（L (STAND F32-F34)、E (K-E1)）」
   · 导航设施合并：「LMN/POU/CEN VOR 失效，多条 SID/STAR 不可用」
+  · 因导航台失效导致 SID/STAR 不可用时，必须保留跑道号与程序名，不得压成「导航台不工作」：「POU VOR/DME 失效，RWY01L/01R SID（SAREX-1/VIBOS-1）不可用」
   · LOW 项一律不要写进 factors（界面会按机场自动合并），只写 HIGH / MED / GND CHECK / CHECK TIME 的依据。
 - actions 只写机组需要核对/确认的动作（≤3 条），不写放行决定。
 - factors / actions 必须写成中文结论（如「POU/CEN VOR 失效，多条 SID/STAR 不可用」），禁止只列通告编号。可带 1–2 个关键编号辅助定位。
@@ -1837,6 +2123,46 @@ def _agent_notam_block(label, icao, nd, fw=None):
         rows.append(f'（另有 {skipped} 条未过期通告不在本航班时段（{win}），已省略，无需判读）')
     return head + '\n' + '\n'.join(rows), sent
 
+def _agent_fir_notam_block(dep_nd, arr_nd, dep, arr, dep_win, arr_win):
+    """区域(FIR)通告：把规则引擎已列为需关注的条目送入模型，避免区域通告无人判读。"""
+    try:
+        fds = collect_fir_notams(dep_nd, arr_nd, dep, arr, dep_win, arr_win)
+    except Exception:
+        return '', 0
+    blocks, sent = [], 0
+    for fd in fds or []:
+        shown = []
+        for k in ('high', 'med', 'gnd_check', 'check_time'):
+            shown.extend(fd.get(k) or [])
+        if not shown:
+            continue
+        rows = []
+        for n in shown[:AGENT_NOTAM_LIMIT]:
+            desc = re.sub(r'\s+', ' ', n.get('desc') or '')[:AGENT_NOTAM_DESC]
+            rows.append(f"{n.get('id', '')}|{fd.get('fir', '')}"
+                        f"|{n.get('cat') or 'MED'}|{desc}")
+        blocks.append(f'【NOTAM 区域 {fd.get("fir", "")} FIR（已按航段筛选，{len(shown)} 条需判读）】\n'
+                      + '\n'.join(rows))
+        sent += min(len(shown), AGENT_NOTAM_LIMIT)
+    return '\n'.join(blocks), sent
+
+def _agent_manual_block(text, dep, arr):
+    """把粘贴的通告结构化后送模型：避免按 2 万字硬截断把后半段机场通告整段丢掉。"""
+    try:
+        parsed, unrec, _fmt = parse_manual_notams(text)
+    except Exception:
+        parsed, unrec = {}, []
+    rows = []
+    for icao in (dep, arr):
+        for n in (parsed.get(icao) or [])[:AGENT_NOTAM_LIMIT]:
+            desc = re.sub(r'\s+', ' ', n.get('desc') or '')[:AGENT_NOTAM_DESC]
+            rows.append(f"{n.get('id', '')}|{icao}|{classify_notam(dict(n))}|{desc}")
+    if not rows:
+        return text[:20000]
+    if unrec:
+        rows.append(f'（另有 {len(unrec)} 段粘贴文本未识别，未送入判读）')
+    return '\n'.join(rows)
+
 def _repair_json(t):
     """尽力修复被 max_tokens 截断的 JSON（补全字符串与括号）。"""
     stack, in_str, esc = [], False, False
@@ -1951,15 +2277,26 @@ def run_agent(params, cfg):
     arr_block, arr_sent = _agent_notam_block('落地机场', arr, data.get('arr_notam'), arr_win)
     parts.append(dep_block)
     parts.append(arr_block)
+    fir_block, fir_sent = _agent_fir_notam_block(
+        data.get('dep_notam'), data.get('arr_notam'), dep, arr, dep_win, arr_win)
+    if fir_block:
+        parts.append(fir_block)
     parts.append('</DATA>')
     user = '\n'.join(parts)
 
     manual_taf = (params.get('manual_taf') or '').strip()
     manual_notam = (params.get('manual_notam') or '').strip()
     if manual_taf:
-        user += f'\n\n【用户粘贴的 TAF 报文（以此为准）】\n{manual_taf[:6000]}'
+        picks = []
+        for ic in dict.fromkeys([dep, arr]):
+            t = extract_taf_for(manual_taf, ic)
+            if t:
+                picks.append(t)
+        user += '\n\n【用户粘贴的 TAF 报文（以此为准）】\n' + \
+                ('\n'.join(picks) if picks else manual_taf[:6000])
     if manual_notam:
-        user += f'\n\n【用户粘贴的 NOTAM（JEP Pro/官方，优先采用，同号覆盖）】\n{manual_notam[:20000]}'
+        user += '\n\n【用户粘贴的 NOTAM（优先采用，同号覆盖）】\n' + \
+                _agent_manual_block(manual_notam, dep, arr)
     user += '\n\n请按规则判读，只输出 JSON。'
 
     scope = 'full' if str(params.get('ai_scope') or '').lower() in ('full', 'a') else 'override'
@@ -2003,7 +2340,7 @@ def run_agent(params, cfg):
         ai['notam_judgments'] = js if isinstance(js, list) else []
 
     meta = {'prefetch_ms': prefetch_ms, 'llm_ms': llm_ms,
-            'notam_count': dep_sent + arr_sent,
+            'notam_count': dep_sent + arr_sent + fir_sent,
             'prompt_chars': len(user), 'scope': scope,
             'corrections': len(ai.get('notam_judgments') or [])}
     return ai, meta, usage
@@ -2031,6 +2368,32 @@ def _cn_summary(s):
     s = re.sub(r'\bCLSD\b', '关闭', s)
     return s
 
+def _enforce_level_rules(desc, lvl):
+    """AI 判读落桶前，用硬规则兜底，避免模型把“关闭/灯光/导航失效”判低或判串。
+    只做向上修正，不会把 HIGH 降级。"""
+    d = desc or ''
+    if not lvl:
+        return lvl
+    light_off = bool(re.search(r'\bLGT\b|\bLIGHTS?\b|LIGHTING|灯', d, re.I)
+                     and re.search(r'CLSD|CLOSED|U/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|不工作|关闭|停用|不可用', d, re.I)
+                     and not re.search(r'OBST\s*LGT|障碍灯', d, re.I))
+    if light_off:
+        if re.search(r'\b(?:RWY|RUNWAY)|跑道', d, re.I):
+            return 'MED' if lvl == 'LOW' else lvl          # 跑道灯光不可用 ≥ MED
+        if lvl in ('MED', 'LOW'):
+            return 'GND CHECK'                              # 滑行道灯光关闭 = 非关闭类限制
+        return lvl
+    rwy_cls = bool(re.search(r'\b(?:RWY|RUNWAY)[^\n]{0,30}?(?:CLSD|CLOSED|关闭)', d, re.I))
+    twy_cls = bool(re.search(r'(?:\b(?:TWY|TXL)|滑行道)[^\n]{0,60}?(?:CLSD|CLOSED|关闭)', d, re.I))
+    if (rwy_cls or twy_cls) and lvl in ('LOW', 'GND CHECK'):
+        return 'MED'                                        # 关闭类一律 MED（含区段/部分关闭）
+    nav_u_s = bool(re.search(r'\b(?:ILS|LOC|DME|VOR|NDB|LDA)\b|\bGP\b|GLIDE\s*(?:PATH|SLOPE)|下滑', d, re.I)
+                   and re.search(r'U/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|不提供使用|停用|不工作',
+                                 d, re.I))
+    if nav_u_s and lvl == 'LOW':
+        return 'MED'
+    return lvl
+
 def apply_ai_judgments(brief, judgments):
     """把 AI 判读结果写回通告并重新分桶。未列出的通告保持规则引擎结果。"""
     jmap = {}
@@ -2047,6 +2410,7 @@ def apply_ai_judgments(brief, judgments):
                 continue
             lvl = _norm_level(j.get('level'))
             if lvl:
+                lvl = _enforce_level_rules(n.get('desc') or '', lvl)
                 n['ai_level'] = lvl
             if j.get('summary'):
                 s = _cn_summary(j['summary'])
@@ -2069,10 +2433,48 @@ def apply_ai_judgments(brief, judgments):
         rebuilt['low'] = buckets['LOW']
         rebuilt['folded'] = folded
         brief[key] = rebuilt
+    # 区域(FIR)通告：同样写回 AI 判读并重新分桶（低影响仍不展示）
+    for fd in brief.get('fir_notams') or []:
+        if not isinstance(fd, dict):
+            continue
+        active = fd.get('active') or []
+        for n in active:
+            j = jmap.get(str(n.get('id') or '').strip().upper())
+            if not j:
+                continue
+            lvl = _norm_level(j.get('level'))
+            if lvl:
+                n['ai_level'] = _enforce_level_rules(n.get('desc') or '', lvl)
+            if j.get('summary'):
+                s = _cn_summary(j['summary'])
+                if re.search(r'[\u4e00-\u9fff]', s):
+                    n['ai_summary'] = s
+        buckets = {'HIGH': [], 'MED': [], 'GND CHECK': [], 'CHECK TIME': [], 'LOW': []}
+        for n in active:
+            lvl = n.get('ai_level') or n.get('cat') or 'MED'
+            buckets.get(lvl, buckets['MED']).append(n)
+        fd['high'] = buckets['HIGH']
+        fd['med'] = buckets['MED']
+        fd['gnd_check'] = buckets['GND CHECK']
+        fd['check_time'] = buckets['CHECK TIME']
+        fd['low'] = []
+        shown = sum(len(buckets[k]) for k in ('HIGH', 'MED', 'GND CHECK', 'CHECK TIME'))
+        fd['hidden_low'] = max(0, len(active) - shown)
 
 def _low_fallback_summary(desc):
     """无 AI 摘要时的 LOW 兜底分类（仅覆盖常见且易误判的类别）。"""
     d = (desc or '').upper()
+    if re.search(r'NEW\s+RWY', d) and re.search(r'NOT\s+IN\s+USE|NOT\s+IN\s+SERVICE', d):
+        m = re.search(r'NEW\s+RWY\s*([\dLRC/]+)', d)
+        return f'新跑道 {m.group(1)} 未启用，起降注意' if m else '新跑道未启用，起降注意'
+    if re.search(r'HOT\s+TAXI|WARM-?UP|DE-?ICING|ANTI-?ICING', d):
+        return '热滑/暖机/除冰作业需提前告知管制'
+    if re.search(r'RAPID\s+EXIT|FULLY\s+VACATE', d):
+        return '落地后经快速脱离道尽快脱离跑道'
+    if re.search(r'\bLVP\b', d) and re.search(r'CHANGED\s+TO', d):
+        m = re.search(r"CHANGED\s+TO\s*'([^']+)'", d)
+        if m:
+            return 'LVP 适用跑道改为 ' + m.group(1).replace('RWY', '').replace(',', '/')
     if re.search(r'OBST\s*LGT\s*(?:U/S|UNSERVICEABLE|OUT OF SERVICE)', d):
         return '障碍灯不工作'
     if re.search(r'UNMANNED\s+(?:ACFT|AIRCRAFT)|BEYOND\s+VISUAL\s+LINE\s+OF\s+SIGHT|\bUAS\b|\bUAV\b|\bDRONE\b|UA\s+ACT', d):
@@ -2083,6 +2485,27 @@ def _low_fallback_summary(desc):
         m = re.search(r'SPOT\s+(\d+)(?:\s+(?:THRU|TO)\s+(\d+))?', d)
         spots = f'{m.group(1)}–{m.group(2)} 号机位' if m and m.group(2) else (f'{m.group(1)} 号机位' if m else '机位')
         return f'{spots} TSAT 显示不可用（VDGS 故障）' if 'TSAT' in d else f'{spots} VDGS 不可用'
+    if re.search(r'(?:^|\s)\d{1,2}[.)]\s*TWY', d) and re.search(r'\bCLSD\b|\bCLOSED\b', d):
+        return '滑行道多段关闭（施工/维护）'
+    if re.search(r'WIP\b', d) and re.search(r'FLW\s+AREA|FOLLOWING\s+AREA', d):
+        rwys = []
+        for r in re.findall(r'\bRWY\s*(\d{1,2}[RLC]?)', d):
+            if r not in rwys:
+                rwys.append(r)
+        n = len(re.findall(r'(?:^|\s)\d{1,2}[.)]\s', d))
+        return f'施工区域（RWY {"/".join(rwys)} 周边 {n} 处）' if rwys else f'施工区域（{n} 处）'
+    if re.search(r'MOVING\s+(?:TEMPO\s+)?OBSTACLE|(?:TEMPO\s+)?MOVING\s+OBSTACLE', d):
+        lgt = '红闪灯' if re.search(r'RED\s+FLASHING\s+LGT', d) else ('白闪灯' if re.search(r'WHITE\s+FLASHING\s+LGT', d) else '')
+        return f'新增移动临时障碍物（{lgt}）' if lgt else '新增移动临时障碍物'
+    m = re.search(r'(?:PARKING|PRKG|ACFT|AIRCRAFT)\s+STAND\s*(?:NR\.?\s*)?([\w,/-]+)', d)
+    if m and re.search(r'\bCLSD\b|\bCLOSED\b', d):
+        return f'停机位 {m.group(1)} 关闭'
+    if re.search(r'ADD\s+NEW\s+TEMPO\s+OBST', d):
+        r = re.search(r'RADIUS\s+OF\s+(\d+)\s*KM', d)
+        return f'半径{r.group(1)}KM内临时障碍物' if r else '临时障碍物'
+    wm = re.search(r'WINGSPAN\s+(?:LESS THAN|NOT MORE THAN|MAX(?:IMUM)?)\s*(\d+)\s*M', d)
+    if wm:
+        return f'仅翼展<{wm.group(1)}M 可用'
     return ''
 
 
@@ -2280,8 +2703,13 @@ class Handler(BaseHTTPRequestHandler):
             body = body.encode('utf-8')
         self.send_response(code)
         self.send_header('Content-Type', ctype)
+        if 'text/html' in ctype:
+            # 页面每次重新校验，避免浏览器继续使用旧的 app.html
+            self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Access-Control-Allow-Origin', '*')
+        # 允许 https 页面（如 ioc.csair.com）访问本机 http 服务（Private Network Access）
+        self.send_header('Access-Control-Allow-Private-Network', 'true')
         self.end_headers()
         self.wfile.write(body)
 
@@ -2304,6 +2732,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def do_OPTIONS(self):
+        """CORS 预检（浏览器扩展从 ioc.csair.com 页面/扩展源回传数据时需要）。"""
+        self.send_response(204)
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Access-Control-Allow-Private-Network', 'true')
+        self.send_header('Access-Control-Max-Age', '86400')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
 
     def do_GET(self):
         u = urlparse(self.path)
