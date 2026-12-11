@@ -745,7 +745,7 @@ def classify_notam(notam, fw_start=None, fw_end=None):
     # ── 灯光类通告：跑道灯光/助航设施不可用 → MED；滑行道灯光关闭 → GND CHECK（非关闭类）──
     # 注意：障碍灯（OBST LGT）不在此处理，仍归 LOW
     if re.search(r'\bLGT\b|\bLIGHTS?\b|LIGHTING|灯', desc) and \
-       re.search(r'CLSD|CLOSED|U/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|不工作|关闭|停用|不可用', desc) and \
+       re.search(r'CLSD|CLOSED|U/S|UNSERVICEAB(?:LE|ILITY)|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|不工作|关闭|停用|不可用', desc) and \
        not re.search(r'OBST\s*LGT|障碍灯', desc):
         if re.search(r'\b(?:RWY|RUNWAY)|跑道', desc):
             return 'MED'
@@ -776,8 +776,13 @@ def classify_notam(notam, fw_start=None, fw_end=None):
     # MED: taxiway closure (CN) — "关闭S1滑行道"
     if re.search(r'关闭\s*\S{1,6}滑行道', desc):
         return 'MED'
-    # MED: taxiway segment closure (CN) — "关闭Q滑以东的J43滑"
+    # MED: taxiway segment closure (CN) — "关闭Q滑以东的J43滑" / "关闭T13滑以北的V1 滑"
+    if re.search(r'关闭\s*[A-Z0-9]{1,5}\s*滑(?:行道|道)?\s*(?:以东|以西|以南|以北)\s*的?\s*[A-Z0-9]{1,5}\s*滑', desc):
+        return 'MED'
     if '关闭' in desc and re.search(r'\S{1,6}滑\b', desc):
+        return 'MED'
+    # MED: AIP RESTRICTION 情报区/飞行计划要求（影响放行计划）
+    if re.search(r'AIP\s+RESTRICTION', desc) and re.search(r'FLT\s+PLANNING|FLIGHT\s+PLAN|\bFPL\b', desc):
         return 'MED'
     # MED: intersections closed (EN) — "INT C3, P3 CLSD"
     if re.search(r'\bINT\s+[\w,\s]+CLSD', desc):
@@ -886,6 +891,9 @@ def fir_notam_level(n):
         return 'MED' if (terminal and op_alt) else 'LOW'
     if q == 'QARCH' or FIR_REROUTE_RE.search(desc):
         return 'MED'
+    # AIP RESTRICTION 情报区飞行计划要求：需在放行/领航计划阶段核对执行
+    if re.search(r'AIP\s+RESTRICTION', desc) and re.search(r'FLT\s+PLANNING|FLIGHT\s+PLAN|\bFPL\b', desc):
+        return 'MED'
     return 'LOW'
 
 def classify_fir_notams(notams, fw_start=None, fw_end=None):
@@ -934,7 +942,7 @@ def parse_jep_notams(text):
     unrecognized = []
     header_re = re.compile(
         r'^[（(]?[*＊]{0,2}[）)]?\s*((?:[A-Z]{4}\s+)+)([A-Z]\d{3,4}/\d{2})\s+'
-        r'(\d{12})\s*-\s*(\d{12}|[（(]永久[）)]|等待下一步通知)'
+        r'(\d{12})\s*-\s*(\d{12}|[（(]?永久(?:有效)?[）)]?|等待下一步通知)'
     )
     divider_re = re.compile(r'^(?:-{5,}|\*{4}).*')
     # 公司 PIB 的页眉/页脚行，不属于通告正文
@@ -948,7 +956,9 @@ def parse_jep_notams(text):
             codes, nid, start_s, end_s, desc_lines = current
             desc = re.sub(r'\s+', ' ', ' '.join(desc_lines)).strip()
             desc = re.sub(r'^[（(]大约[）)]\s*', '', desc)
-            if end_s in ('(永久)', '等待下一步通知') or (end_s and end_s[:4] == '2999'):
+            # 公司 PIB 正文首部有时重复带编号（X0012/25 → "AX0012/25 AIP RESTRICTION ..."）
+            desc = re.sub(r'^(?:[A-Z]{1,2})?' + re.escape(nid) + r'\s+', '', desc)
+            if '永久' in end_s or '等待下一步通知' in end_s or (end_s and end_s[:4] == '2999'):
                 expires = 'PERMANENT'
             elif end_s:
                 expires = f'{end_s[:4]}-{end_s[4:6]}-{end_s[6:8]} {end_s[8:10]}:{end_s[10:12]} UTC'
@@ -1430,14 +1440,14 @@ def get_notams(icao, force=False):
         if active:
             result['source_warning'] = (
                 '在线数据源(FAA)不可达，当前显示本地缓存数据。'
-                '建议核对JEP Pro / 官方AIS获取最新通告。'
+                '建议核对官方 AIS / 公司 PIB 获取最新通告。'
             )
         else:
-            result['source_warning'] = '在线数据源(FAA)不可达且无本地缓存，请核对JEP Pro / 官方AIS。'
+            result['source_warning'] = '在线数据源(FAA)不可达且无本地缓存，请核对官方 AIS / 公司 PIB。'
     else:
         result['source_warning'] = (
             'NOTAM来源：FAA官方NOTAM检索(国际覆盖)，'
-            '建议交叉核对JEP Pro / 官方AIS确认完整性。'
+            '建议交叉核对官方 AIS / 公司 PIB 确认完整性。'
         )
 
     _notam_cache[icao] = (now, result)
@@ -1669,6 +1679,24 @@ def build_brief(params):
         arr_hour_2 = 0
         arr_date_2 = (datetime.strptime(arr_date, '%Y-%m-%d') + timedelta(days=1)).strftime('%Y-%m-%d')
 
+    # 粘贴内容优先：某机场已有粘贴通告/TAF 时不再在线获取
+    manual_notams, manual_unrecognized, manual_fmt = parse_manual_notams(manual_notam_text)
+    manual_firs = {}
+    _m = re.search(r'情报区[:：]\s*([A-Z]{4}(?:\s+[A-Z]{4})*)', manual_notam_text or '')
+    _fir_codes = set(_m.group(1).split()) if _m else set()
+    for _code, _lst in (manual_notams or {}).items():
+        if _code in (dep, arr) or len(_code) != 4:
+            continue
+        if _fir_codes and _code not in _fir_codes:
+            continue
+        _valid = [n for n in _lst if not n.get('expired') and not n.get('not_yet_effective')]
+        if _valid:
+            manual_firs[_code] = _valid
+    dep_taf_paste = extract_taf_for(manual_taf_text, dep) if manual_taf_text.strip() else ''
+    arr_taf_paste = extract_taf_for(manual_taf_text, arr) if manual_taf_text.strip() else ''
+    skip_dep_notam = bool(manual_notams.get(dep))
+    skip_arr_notam = bool(manual_notams.get(arr))
+
     # Parallel fetch all external data
     with ThreadPoolExecutor(max_workers=8) as executor:
         futures = {}
@@ -1677,12 +1705,16 @@ def build_brief(params):
         futures['dep_wx'] = executor.submit(get_wx_cached, dep, date, int(dep_time[:2]))
         futures['arr_wx_1'] = executor.submit(get_wx_cached, arr, arr_date, arr_hour_1)
         futures['arr_wx_2'] = executor.submit(get_wx_cached, arr, arr_date_2, arr_hour_2)
-        # TAF — use precise UTC date
-        futures['taf'] = executor.submit(get_taf_cached, arr, taf_utc_date, taf_utc_h, taf_utc_m)
-        futures['dep_taf'] = executor.submit(get_taf_cached, dep, dep_taf_utc_date, dep_taf_utc_h, dep_taf_utc_m)
-        # NOTAM
-        futures['dep_notam'] = executor.submit(get_notams, dep)
-        futures['arr_notam'] = executor.submit(get_notams, arr)
+        # TAF — use precise UTC date（已有粘贴 TAF 的机场跳过在线）
+        if not arr_taf_paste:
+            futures['taf'] = executor.submit(get_taf_cached, arr, taf_utc_date, taf_utc_h, taf_utc_m)
+        if not dep_taf_paste:
+            futures['dep_taf'] = executor.submit(get_taf_cached, dep, dep_taf_utc_date, dep_taf_utc_h, dep_taf_utc_m)
+        # NOTAM（已有粘贴通告的机场跳过在线）
+        if not skip_dep_notam:
+            futures['dep_notam'] = executor.submit(get_notams, dep)
+        if not skip_arr_notam:
+            futures['arr_notam'] = executor.submit(get_notams, arr)
 
         # Collect results
         for key, future in futures.items():
@@ -1722,8 +1754,7 @@ def build_brief(params):
         arr_wx_1['risk'] = risk_wx(arr_wx_1['pop'], arr_wx_1['vis'], arr_wx_1['wx_code'])
         result['arr_wx'] = arr_wx_1
 
-    # ── Manual paste overrides (JEP Pro / ICAO) ──
-    manual_notams, manual_unrecognized, manual_fmt = parse_manual_notams(manual_notam_text)
+    # ── Manual paste overrides（公司 PIB / JEP Pro / ICAO 标准均可） ──
     result['notam_unrecognized'] = manual_unrecognized
 
     # TAF override — 粘贴的TAF按其ICAO归属到出发/到达场（缺省归到达场）
@@ -1771,17 +1802,17 @@ def build_brief(params):
             if notam_mode == 'manual':
                 if ml:
                     nd = classify_notam_list(ml)
-                    nd['source_warning'] = (f'JEP Pro通告{len(ml)}条(仅以粘贴为准)'
+                    nd['source_warning'] = (f'粘贴通告{len(ml)}条(仅以粘贴为准)'
                                              if ml_is_jep else f'手动粘贴{len(ml)}条(仅以粘贴为准)')
                 else:
                     nd = {
                         'active': [], 'med': [], 'gnd_check': [], 'low': [], 'folded': [],
-                        'source_warning': '手动模式：未粘贴有效NOTAM，请展开粘贴框粘贴JEP Pro通告'}
+                        'source_warning': '手动模式：未粘贴有效NOTAM，请展开粘贴框粘贴通告'}
             else:
                 if ml:
                     if ml_is_jep:
                         nd = classify_notam_list(ml)
-                        nd['source_warning'] = f'JEP Pro通告{len(ml)}条(整组覆盖在线/缓存数据)'
+                        nd['source_warning'] = f'粘贴通告{len(ml)}条(以粘贴为准，未在线获取)'
                     else:
                         nd = merge_notam_data(base_nd, ml)
                         nd['source_warning'] = f'含手动粘贴{len(ml)}条(同号覆盖在线/缓存数据)'
@@ -1800,13 +1831,29 @@ def build_brief(params):
                 re_nd['source_warning'] = nd['source_warning']
             result[key] = re_nd
 
-    # ── 区域(FIR)通告：由起降场通告的 Q) 前缀自动推导 FIR 并分类 ──
-    try:
-        result['fir_notams'] = collect_fir_notams(
-            result.get('dep_notam'), result.get('arr_notam'),
-            dep, arr, dep_win, arr_win)
-    except Exception:
-        result['fir_notams'] = []
+    # ── 区域(FIR)通告：粘贴含情报区通告时以粘贴为准，否则由起降场 Q) 前缀在线推导 ──
+    if manual_firs:
+        fds = []
+        for code, lst in manual_firs.items():
+            nd = classify_fir_notams(lst, dep_win[0], arr_win[1])
+            nd['fir'] = code
+            nd['low'] = []
+            shown = sum(len(nd.get(k) or []) for k in ('high', 'med', 'gnd_check', 'check_time'))
+            nd['hidden_low'] = len(nd.get('active') or []) - shown
+            # 只保留有需要关注条目的区域，避免整份 PIB 的十个情报区全铺开
+            if shown == 0:
+                continue
+            nd['source_warning'] = (f'区域通告（{code}）：来自粘贴内容（{len(lst)}条），'
+                                    f'未在线获取')
+            fds.append(nd)
+        result['fir_notams'] = fds
+    else:
+        try:
+            result['fir_notams'] = collect_fir_notams(
+                result.get('dep_notam'), result.get('arr_notam'),
+                dep, arr, dep_win, arr_win)
+        except Exception:
+            result['fir_notams'] = []
 
     return result, 200
 
@@ -2026,8 +2073,10 @@ def _agent_ctx(params):
         'dep_taf_args': (dep_taf_utc_date, dep_taf_h, dep_taf_m),
     }
 
-def _agent_prefetch(ctx):
-    """并行预取起降机场 WX / TAF / NOTAM（与 build_brief 同源、共用缓存）。"""
+def _agent_prefetch(ctx, skip=None):
+    """并行预取起降机场 WX / TAF / NOTAM（与 build_brief 同源、共用缓存）。
+    skip: 已有粘贴内容的项，跳过在线获取。"""
+    skip = skip or set()
     dep, arr = ctx['dep'], ctx['arr']
     dep_h = int(ctx['dep_time'][:2])
     arr_h = int(ctx['arr_time'][:2])
@@ -2045,6 +2094,8 @@ def _agent_prefetch(ctx):
         'arr_taf': (get_taf_cached, (arr,) + tuple(ctx['arr_taf_args'])),
         'dep_taf': (get_taf_cached, (dep,) + tuple(ctx['dep_taf_args'])),
     }
+    for _k in skip:
+        jobs.pop(_k, None)
     out = {}
     with ThreadPoolExecutor(max_workers=7) as ex:
         futs = {k: ex.submit(fn, *args) for k, (fn, args) in jobs.items()}
@@ -2249,7 +2300,19 @@ def run_agent(params, cfg):
     """单次往返：服务器并行预取数据 → 一次 LLM 调用输出结构化判读。"""
     ctx = _agent_ctx(params)
     t0 = time.time()
-    data = _agent_prefetch(ctx)
+    # 已有粘贴内容的机场不再在线获取
+    _mn, _, _ = parse_manual_notams(params.get('manual_notam') or '')
+    _mt = (params.get('manual_taf') or '').strip()
+    skip = set()
+    if _mn.get(ctx['dep']):
+        skip.add('dep_notam')
+    if _mn.get(ctx['arr']):
+        skip.add('arr_notam')
+    if _mt and extract_taf_for(_mt, ctx['dep']):
+        skip.add('dep_taf')
+    if _mt and extract_taf_for(_mt, ctx['arr']):
+        skip.add('arr_taf')
+    data = _agent_prefetch(ctx, skip)
     prefetch_ms = int((time.time() - t0) * 1000)
 
     dep, arr = ctx['dep'], ctx['arr']
@@ -2263,8 +2326,9 @@ def run_agent(params, cfg):
     ]
     if data.get('arr_wx2'):
         parts.append(_agent_wx_line(f'【WX {arr} 落地后1H】', data.get('arr_wx2')))
-    parts.append(_agent_taf_block(arr, data.get('arr_taf'), ctx['arr_taf_target']))
-    if dep != arr:
+    if 'arr_taf' not in skip:
+        parts.append(_agent_taf_block(arr, data.get('arr_taf'), ctx['arr_taf_target']))
+    if dep != arr and 'dep_taf' not in skip:
         parts.append(_agent_taf_block(dep, data.get('dep_taf'), ctx['dep_taf_target']))
 
     def _agent_win(dt_str):
@@ -2273,12 +2337,18 @@ def run_agent(params, cfg):
 
     dep_win = _agent_win(ctx['dep_utc'])
     arr_win = _agent_win(ctx['arr_utc'])
-    dep_block, dep_sent = _agent_notam_block('起飞机场', dep, data.get('dep_notam'), dep_win)
-    arr_block, arr_sent = _agent_notam_block('落地机场', arr, data.get('arr_notam'), arr_win)
-    parts.append(dep_block)
-    parts.append(arr_block)
-    fir_block, fir_sent = _agent_fir_notam_block(
-        data.get('dep_notam'), data.get('arr_notam'), dep, arr, dep_win, arr_win)
+    dep_block, dep_sent = (('', 0) if 'dep_notam' in skip
+                           else _agent_notam_block('起飞机场', dep, data.get('dep_notam'), dep_win))
+    arr_block, arr_sent = (('', 0) if 'arr_notam' in skip
+                           else _agent_notam_block('落地机场', arr, data.get('arr_notam'), arr_win))
+    if dep_block:
+        parts.append(dep_block)
+    if arr_block:
+        parts.append(arr_block)
+    fir_block, fir_sent = ('', 0)
+    if not re.search(r'情报区[:：]\s*[A-Z]{4}', params.get('manual_notam') or ''):
+        fir_block, fir_sent = _agent_fir_notam_block(
+            data.get('dep_notam'), data.get('arr_notam'), dep, arr, dep_win, arr_win)
     if fir_block:
         parts.append(fir_block)
     parts.append('</DATA>')
