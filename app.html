@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-11-13">
+<meta name="app-build" content="2026-12-11-16">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -339,19 +339,19 @@ if ('serviceWorker' in navigator) {
     </div>
   </div>
 
-  <!-- 手动粘贴 (JEP Pro) -->
+  <!-- 手动粘贴（公司通告 / 官方通告） -->
   <div class="paste-card">
-    <button class="paste-toggle" onclick="togglePaste()">▸ 手动粘贴 TAF / NOTAM（可选，来自 JEP Pro 等软件）</button>
+    <button class="paste-toggle" onclick="togglePaste()">▸ 手动粘贴 TAF / NOTAM（可选）</button>
     <div class="paste-body" id="paste-body">
       <div class="form-group" style="margin-bottom:12px;">
-        <label>ARR TAF 粘贴</label>
+        <label>TAF 粘贴</label>
         <textarea id="manual_taf" placeholder="TAF WMKK 291100Z 2912/3018 14004KT 6000 HZ FEW030&#10;TEMPO 2918/3002 4000 RA BKN020 ..."></textarea>
       </div>
       <div class="form-group">
         <label>NOTAM 粘贴（DEP 或 ARR，自动识别机场）</label>
         <textarea id="manual_notam" placeholder="A2923/26 NOTAMN&#10;Q) WMKK/QMXLC/IV/NBO/A/000/999/&#10;A) WMKK&#10;B) 2609250000&#10;C) 2610312359&#10;E) TWY E BTN INT E2 AND INT E4 CLSD&#10;&#10;（可同时粘贴多条，空行分隔）"></textarea>
       </div>
-      <div class="paste-hint">从 JEP Pro 复制通告原文粘贴，系统自动解析、分类并按翼展≤36m(C类)标准评估。支持 ICAO 格式（A)/C)/E)）和 JEP 中文导出。默认「合并」：粘贴的同号通告覆盖在线/缓存；⚙ 设置切「仅手动粘贴」= 强制以粘贴为准（忽略其他来源）；未能识别的文本会在结果末端列出供人工核对。</div>
+      <div class="paste-hint">粘贴通告/TAF 原文即可，系统自动解析、分类并按翼展≤36m(C类)标准评估。有粘贴内容时，对应机场不再在线获取。支持 ICAO 格式（A)/C)/E)）、公司 PIB 与 JEP 中文导出。默认「合并」：粘贴的同号通告覆盖在线/缓存；⚙ 设置切「仅手动粘贴」= 强制以粘贴为准（忽略其他来源）；未能识别的文本会在结果末端列出供人工核对。</div>
       <div class="paste-hint" id="paste_feedback" style="margin-top:6px;font-weight:600;"></div>
     </div>
   </div>
@@ -853,7 +853,7 @@ function togglePaste() {
   const btn = document.querySelector('.paste-toggle');
   body.classList.toggle('open');
   btn.textContent = body.classList.contains('open')
-    ? '▾ 手动粘贴 TAF / NOTAM（可选）' : '▸ 手动粘贴 TAF / NOTAM（可选，来自 JEP Pro 等软件）';
+    ? '▾ 手动粘贴 TAF / NOTAM（可选）' : '▸ 手动粘贴 TAF / NOTAM（可选）';
 }
 
 document.addEventListener('keydown', function(e) {
@@ -891,7 +891,7 @@ async function refreshNotams() {
   const dep = (document.getElementById('dep').value || '').trim().toUpperCase();
   const arr = (document.getElementById('arr').value || '').trim().toUpperCase();
   if (!SERVER_MODE) {
-    showToast('本地双击模式没有服务器，无法刷新缓存。请用 start.bat 启动服务器后再点击，或展开粘贴框粘贴 JEP Pro 通告。');
+    showToast('本地双击模式没有服务器，无法刷新缓存。请用 start.bat 启动服务器后再点击，或展开粘贴框粘贴通告。');
     return;
   }
   const old = btn.textContent;
@@ -1214,13 +1214,14 @@ async function fillClientFallbacks(data, dep, arr, date, dep_time, arr_time) {
   }
   await Promise.allSettled(jobs);
 
-  // TAF：在线获取失败时回退浏览器直连（手动模式不触发）
+  // TAF：在线获取失败时回退浏览器直连（手动模式、或该机场已粘贴 TAF 时不触发）
   if (settings.taf_mode !== 'manual') {
-    if (!data.dep_taf || data.dep_taf.error) {
+    const mt = (document.getElementById('manual_taf') || {}).value || '';
+    if ((!data.dep_taf || data.dep_taf.error) && !extractTafFor(mt, dep)) {
       const td = await fetchTafDirect(dep, dep_time, date, false);
       if (td && !td.error) data.dep_taf = td;
     }
-    if (!data.taf || data.taf.error) {
+    if ((!data.taf || data.taf.error) && !extractTafFor(mt, arr)) {
       const ta = await fetchTafDirect(arr, arr_time, date, isOvernight);
       if (ta && !ta.error) data.taf = ta;
     }
@@ -1255,12 +1256,14 @@ async function buildLocalBrief(dep, arr, date, dep_time, arr_time, arr_date_in) 
   const manualNotam = document.getElementById('manual_notam').value.trim();
   const manualParsed = manualNotam ? parseManualNotams(manualNotam) : { byAirport: {}, unrecognized: [], fmt: 'none' };
 
-  // 尽早并发启动在线NOTAM获取（与WX/TAF并行，失败自动回退缓存/手动粘贴）
+  // 尽早并发启动在线NOTAM获取（已有粘贴通告的机场不再在线获取）
+  const pastedDepN = ((manualParsed.byAirport || {})[dep] || []).length > 0;
+  const pastedArrN = ((manualParsed.byAirport || {})[arr] || []).length > 0;
   const notamOnlinePromise = (settings.notam_mode === 'manual')
     ? Promise.resolve(null)
     : Promise.all([
-        fetchNotamsOnline(dep),
-        dep === arr ? Promise.resolve(null) : fetchNotamsOnline(arr),
+        pastedDepN ? Promise.resolve(null) : fetchNotamsOnline(dep),
+        (dep === arr || pastedArrN) ? Promise.resolve(null) : fetchNotamsOnline(arr),
       ]);
 
   // WX 并行获取（Open-Meteo 直连，支持CORS）
@@ -1285,33 +1288,24 @@ async function buildLocalBrief(dep, arr, date, dep_time, arr_time, arr_date_in) 
   }
   await Promise.allSettled(wxPromises);
 
-  // TAF: 出发场 + 到达场，按来源设置
+  // TAF: 粘贴内容优先（有该机场粘贴 TAF 就不再在线获取）
   const manualNoTaf = { error: 'NO_TAF', message: '手动模式：此机场未粘贴TAF' };
-  if (settings.taf_mode === 'manual' && manualTaf) {
-    const depRaw = extractTafFor(manualTaf, dep);
-    const arrRaw = extractTafFor(manualTaf, arr);
-    if (depRaw || arrRaw) {
-      data.dep_taf = depRaw ? parseTafManual(depRaw, dep, dep_time, date, false) : manualNoTaf;
-      data.taf = arrRaw ? parseTafManual(arrRaw, arr, arr_time, date, isOvernight) : manualNoTaf;
-    } else {
-      const mIcao = tafIcaoOf(manualTaf);
-      if (mIcao === dep && dep !== arr) {
-        data.dep_taf = parseTafManual(manualTaf, dep, dep_time, date, false);
-        data.taf = manualNoTaf;
-      } else {
-        data.taf = parseTafManual(manualTaf, arr, arr_time, date, isOvernight);
-        data.dep_taf = manualNoTaf;
-      }
-    }
-  } else if (settings.taf_mode === 'manual') {
-    data.taf = { error: 'NO_TAF', message: '手动模式：未粘贴TAF，请展开粘贴框粘贴' };
-    data.dep_taf = { error: 'NO_TAF', message: '手动模式：未粘贴TAF，请展开粘贴框粘贴' };
+  const depTafRaw = manualTaf ? extractTafFor(manualTaf, dep) : '';
+  const arrTafRaw = manualTaf ? extractTafFor(manualTaf, arr) : '';
+  if (depTafRaw) data.dep_taf = parseTafManual(depTafRaw, dep, dep_time, date, false);
+  if (arrTafRaw) data.taf = parseTafManual(arrTafRaw, arr, arr_time, date, isOvernight);
+  if (!depTafRaw && !arrTafRaw && manualTaf) {
+    // 旧格式：整段只有一条 TAF
+    const mIcao = tafIcaoOf(manualTaf);
+    if (mIcao === dep && dep !== arr) data.dep_taf = parseTafManual(manualTaf, dep, dep_time, date, false);
+    else data.taf = parseTafManual(manualTaf, arr, arr_time, date, isOvernight);
+  }
+  if (settings.taf_mode === 'manual') {
+    if (!data.dep_taf) data.dep_taf = manualNoTaf;
+    if (!data.taf) data.taf = manualNoTaf;
   } else {
-    data.dep_taf = await fetchTafDirect(dep, dep_time, date, false);
-    data.taf = await fetchTafDirect(arr, arr_time, date, isOvernight);
-    if (data.taf.error && manualTaf) {
-      data.taf = parseTafManual(extractTafFor(manualTaf, arr) || manualTaf, arr, arr_time, date, isOvernight);
-    }
+    if (!data.dep_taf) data.dep_taf = await fetchTafDirect(dep, dep_time, date, false);
+    if (!data.taf) data.taf = await fetchTafDirect(arr, arr_time, date, isOvernight);
   }
 
   // NOTAM: 在线(代理)优先 → 内置缓存 → 手动粘贴（按来源设置合并）
@@ -1830,19 +1824,19 @@ function assembleNotams(icao, manualList, mode, onlineList, flightWindow) {
   const baseActive = base.filter(n => !notamExpired(n.expires, n.id));
   const baseLabel = onlineList ? '在线' : '缓存';
   const manualActive = dedupManual((manualList || []).filter(n => !n.expired));
-  // JEP Pro导出是该机场完整通告组 → 整组覆盖
+  // 粘贴的是该机场完整通告组 → 整组覆盖
   const isJep = manualActive.length > 0 && manualActive.every(n => n.jep);
 
   let notams;
   if (mode === 'manual') {
     notams = manualActive;
     result.source_warning = notams.length > 0
-      ? (isJep ? `JEP Pro通告${notams.length}条(仅以粘贴为准)` : `手动粘贴${notams.length}条(仅以粘贴为准)`)
-      : '手动模式：未粘贴NOTAM，请展开粘贴框粘贴JEP Pro通告';
+      ? (isJep ? `粘贴通告${notams.length}条(仅以粘贴为准)` : `手动粘贴${notams.length}条(仅以粘贴为准)`)
+      : '手动模式：未粘贴NOTAM，请展开粘贴框粘贴通告';
   } else if (mode === 'merge' && manualActive.length > 0) {
     if (isJep) {
       notams = manualActive;
-      result.source_warning = `JEP Pro通告${notams.length}条(整组覆盖${baseLabel})`;
+      result.source_warning = `粘贴通告${notams.length}条(以粘贴为准，未在线获取)`;
     } else {
       const ids = new Set(manualActive.map(n => n.id));
       notams = baseActive.filter(n => !ids.has(n.id)).concat(manualActive);
@@ -1851,12 +1845,12 @@ function assembleNotams(icao, manualList, mode, onlineList, flightWindow) {
   } else {
     notams = baseActive;
     if (onlineList) {
-      result.source_warning = `在线获取${notams.length}条${lastNotamSource ? '(' + lastNotamSource + ')' : ''} · 来源FAA，建议核对JEP Pro`;
+      result.source_warning = `在线获取${notams.length}条${lastNotamSource ? '(' + lastNotamSource + ')' : ''} · 来源FAA，建议核对官方 AIS`;
     } else if (baseActive.length > 0) {
       const fetchedAt = (NOTAM_CACHE[icao] || {}).fetched_at || '';
       result.source_warning = `在线获取失败，显示缓存(获取于 ${fetchedAt.slice(0, 16).replace('T', ' ')} UTC)，可能过期 · 双击 start.command 可稳定在线`;
     } else {
-      result.source_warning = `在线获取失败且无缓存 · 可双击 start.command/start.bat 启动服务器(全自动在线)，或展开粘贴框粘贴JEP Pro通告`;
+      result.source_warning = `在线获取失败且无缓存 · 可双击 start.command/start.bat 启动服务器(全自动在线)，或展开粘贴框粘贴通告`;
     }
   }
 
@@ -2312,6 +2306,58 @@ function summarizeBird(desc) {
 
 function summarizeAipSup(desc) {
   const d = desc.toUpperCase();
+  // ── AIP RESTRICTION / AIP SUPPLEMENT（跑道计划关闭、灯光降级、离场程序调整等）──
+  if (/AIP\s+(?:RESTRICTION|SUPPLEMENT)/.test(d) && !/REF\s+AIP\s+SUP/.test(d)) {
+    const rwys = [];
+    for (const m of d.matchAll(/RWY\s*(\d{1,2}[LRC]?\/\d{1,2}[LRC]?)/g)) {
+      if (!rwys.includes(m[1])) rwys.push(m[1]);
+    }
+    if (/RUNWAY CLOSURE SCHEDULE/.test(d)) {
+      return `跑道计划性关闭（${rwys.length ? rwys.join('、') : '见原文'}，每周固定时段，详见原文）`;
+    }
+    if (/APCH\s+LGT/.test(d) && /CAT\s*1|CAT\s*I\b|DOWNGRADE/.test(d)) {
+      return `进近灯光降级至 CAT I${rwys.length ? `（${rwys.join('、')}）` : ''}`;
+    }
+    if (/DEPARTURE PROCEDURE/.test(d) && /RUNWAY (?:CONFIGURATION|MODE)/.test(d)) {
+      const t = d.match(/(\d{4})\s*UTC\s*TO\s*(\d{4})\s*UTC/);
+      return `离场程序调整（${t ? t[1] + '-' + t[2] + ' UTC ' : ''}按跑道运行模式，详见原文）`;
+    }
+    // 顺序闪光灯不可用
+    if (/SEQUENCE\s+FLG\s+LGT|\(SFL\)/.test(d)) {
+      const r = d.match(/RWY\s*(\d{1,2}[LRC]?)/);
+      return `RWY${r ? r[1] : ''} 顺序闪光灯(SFL)不可用，进近灯光可用`;
+    }
+    // 机位/机坪关闭
+    if (/(?:AIRCRAFT|ACFT)\s+STAND/.test(d) && /CLSD|CLOSED|CLOSURE/.test(d)) {
+      const ids = [];
+      for (const m of d.matchAll(/(?:AIRCRAFT|ACFT)\s+STAND\s+([A-Z]?\d+[A-Z]?)\s+(?:TEMPO\s+)?CLS(?:D|ED)/g)) {
+        if (!ids.includes(m[1])) ids.push(m[1]);
+      }
+      const cl = d.match(/CLOSURE\s+OF\s+(?:AIRCRAFT|ACFT)\s+STAND\s+([A-Z]?\d+[A-Z]?)/);
+      if (cl && !ids.includes(cl[1])) ids.push(cl[1]);
+      if (!ids.length) return null;
+      let s = `机位 ${ids.join('、')} 关闭`;
+      if (/TXL/.test(d)) s += '，TXL 部分关闭';
+      if (/(?:START\s+UP\s+ENG|ENG(?:INE)?\s+START)/.test(d) && /B9/.test(d)) s += '；仅可在 B9 正侧启动发动机';
+      return s;
+    }
+    // A-VDGS 升级
+    if (/A-?VDGS|VISUAL\s+DCKG\s+GUIDANCE/.test(d) && /UPGRAD/.test(d)) {
+      const n = d.match(/(\d+)\s+ACFT\s+STANDS/);
+      return `T2 机位 A-VDGS 分阶段升级${n ? `（${n[1]} 个机位）` : ''}，原 VDGS 继续可用`;
+    }
+    // CTOT 时隙管理
+    if (/CTOT|CALCULATED\s+TKOF\s+TIME/.test(d)) {
+      return '实施 CTOT 时隙管理（允许 ±5 分钟），按 CTOT 执行';
+    }
+    // 军演导致的直飞航路
+    if (/\bMILITARY\s+EX[EC]R?C?I?S?E?/.test(d)) {
+      const dep = d.match(/DEP\/DCT\s+FROM\s+\w+\s+TO\s+([A-Z]{5})/);
+      const arr = d.match(/ARR\s+DCT\s+FM\s+([A-Z]{5})\s+TO\s+\w+/);
+      if (dep) return `因军演临时增设离场直飞航路 ${dep[1]}`;
+      if (arr) return `因军演临时增设进港直飞航路 ${arr[1]}`;
+    }
+  }
   if (!d.includes('REF AIP SUP')) return null;
   const sup = d.match(/REF\s+AIP\s+SUP\s*([0-9]{1,3}\/[0-9]{2})/);
   const nav = d.match(/LOC\/DME\s*(\d+)/);
@@ -2890,6 +2936,13 @@ function summarizeObstacle(desc) {
 
 function summarizeLow(desc) {
   const d = desc.toUpperCase();
+  // ── AIP RESTRICTION / SUPPLEMENT 类（含详细摘要，避免"详见原文"）──
+  const aipLow = summarizeAipSup(desc);
+  if (aipLow) return aipLow;
+  // ── 公司专用 RAIM 监控说明 ──
+  if (/RAIM/.test(d) && /SPECIAL FOR CHINA SOUTHERN|持续监控/.test(d)) {
+    return '该机场 RAIM 预测持续可用（无其他通告说明不可用时段）';
+  }
   // ── 新跑道未启用，起降注意 ──
   if (/NEW\s+RWY/.test(d) && /NOT\s+IN\s+USE|NOT\s+IN\s+SERVICE/.test(d)) {
     const r = d.match(/NEW\s+RWY\s*([\dLRC/]+)/);
