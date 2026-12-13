@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-14-29">
+<meta name="app-build" content="2026-12-14-31">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -1438,7 +1438,7 @@ async function buildLocalBrief(dep, arr, date, dep_time, arr_time, arr_date_in) 
   // 落地日期: 优先取用户填写的 ARR DATE, 否则自动（同日起飞/次日落地）
   const arrDate = arr_date_in || (isOvernight ? new Date(d.getTime() + 86400000).toISOString().slice(0,10) : date);
 
-  // 关注时段 (UTC 毫秒): 该机场操作时间(落地/起飞)前1h ~ 后3h
+  // 关注时段 (UTC 毫秒): 该机场操作时间(落地/起飞)前1h ~ 后3h（NOTAM 窗口；天气单独前2h~后3h）
   const H = 3600000;
   const depUtcMs = bjtToUtc(date, dep_time, false).getTime();
   const arrUtcMs = arr_date_in

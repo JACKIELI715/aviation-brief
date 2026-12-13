@@ -1879,15 +1879,15 @@ def build_brief(params):
     else:
         arr_date = date
 
-    # 关注时段 (UTC): 该机场操作时间(起飞/落地) 前2h ~ 后3h
+    # 关注时段 (UTC): 该机场操作时间(起飞/落地) 前1h ~ 后3h（NOTAM 窗口，天气另按前2h~后3h）
     try:
         dep_utc_dt = (dep_date + timedelta(hours=int(dep_time[:2]), minutes=int(dep_time[2:4]))
                       - timedelta(hours=8)).replace(tzinfo=timezone.utc)
         arr_utc_dt = (datetime.strptime(arr_date, '%Y-%m-%d')
                       + timedelta(hours=int(arr_time[:2]), minutes=int(arr_time[2:4]))
                       - timedelta(hours=8)).replace(tzinfo=timezone.utc)
-        dep_win = (dep_utc_dt - timedelta(hours=2), dep_utc_dt + timedelta(hours=3))
-        arr_win = (arr_utc_dt - timedelta(hours=2), arr_utc_dt + timedelta(hours=3))
+        dep_win = (dep_utc_dt - timedelta(hours=NOTAM_WIN_BEFORE), dep_utc_dt + timedelta(hours=NOTAM_WIN_AFTER))
+        arr_win = (arr_utc_dt - timedelta(hours=NOTAM_WIN_BEFORE), arr_utc_dt + timedelta(hours=NOTAM_WIN_AFTER))
     except Exception:
         dep_win = arr_win = (None, None)
 
@@ -2129,6 +2129,8 @@ AGENT_NOTAM_LIMIT = 70        # 每机场送入模型的最大通告条数
 AGENT_NOTAM_DESC = 240        # 每条 E) 原文截断长度
 WX_WIN_BEFORE = 2             # 天气影响窗口：目标时刻前 N 小时
 WX_WIN_AFTER = 3              # 天气影响窗口：目标时刻后 N 小时
+NOTAM_WIN_BEFORE = 1          # NOTAM 时间相关窗口：目标时刻前 N 小时（与天气窗口分开）
+NOTAM_WIN_AFTER = 3           # NOTAM 时间相关窗口：目标时刻后 N 小时
 
 AGENT_SYSTEM_PROMPT = """你是航空运行方向的 WX / TAF / NOTAM 判读智能体，服务对象是专业航空人员。默认机型按 C 类（B737/A320/C919/C909，翼展 27–36m）。
 
@@ -2150,7 +2152,7 @@ AGENT_SYSTEM_PROMPT = """你是航空运行方向的 WX / TAF / NOTAM 判读智�
 - 通告列表每行格式：编号|规则引擎参考等级|生效~失效|E)原文。参考等级仅供对照，明显判错时可改判。
 - HIGH / MED / GND CHECK / CHECK TIME / LOW 必须逐条输出判读，一条不漏；LOW 也要给中文摘要（≤20 字）。
 - summary 必须是中文；禁止复制/截断英文原文充当摘要。确实无法归类的写「xx类通告，详见原文」。
-- 通告列表已按航班时段（目标时刻前 2h ~ 后 3h）预筛，窗口外通告不会出现在列表中；列表末尾「另有 N 条…已省略」只是数量提示，不要写入 notes / factors / conclusion。
+- 通告列表已按航班时段（目标时刻前 1h ~ 后 3h）预筛，窗口外通告不会出现在列表中；列表末尾「另有 N 条…已省略」只是数量提示，不要写入 notes / factors / conclusion。
 - 中文精简，每条 summary ≤40 字；能删的字都删掉，只保留定位所需信息。
 - 摘要规范（必须遵守）：
   · 滑行道区段关闭：写「编号 (端点-端点) 关闭」，只写一次「关闭」，不写「部分关闭 / 段」。例：TWY L CLSD BTN ACFT STAND F32 AND ACFT STAND F34 →「L (F32-F34) 关闭」；TWY E BTN INT TWY K AND INT E2 CLSD →「E (K-E2) 关闭」；TWY N BTN T12 AND T13 →「N (T12-T13) 关闭」。
@@ -2595,7 +2597,7 @@ def run_agent(params, cfg):
 
     def _agent_win(dt_str):
         dt = datetime.strptime(dt_str, '%Y-%m-%d %H:%M UTC').replace(tzinfo=timezone.utc)
-        return dt - timedelta(hours=WX_WIN_BEFORE), dt + timedelta(hours=WX_WIN_AFTER)
+        return dt - timedelta(hours=NOTAM_WIN_BEFORE), dt + timedelta(hours=NOTAM_WIN_AFTER)
 
     dep_win = _agent_win(ctx['dep_utc'])
     arr_win = _agent_win(ctx['arr_utc'])
