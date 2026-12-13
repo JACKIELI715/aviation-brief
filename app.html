@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-14-28">
+<meta name="app-build" content="2026-12-14-29">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -1085,6 +1085,79 @@ function scheduleOverlapsFlight(text, startMs, endMs) {
   return false;
 }
 
+// ── 分跑道周期关闭（AIP "Runway Closure Schedule"）：解析每条跑道对应的星期/时段 ──
+function runwayClosureDetail(desc) {
+  const s0 = String(desc || '');
+  if (!/RUNWAY CLOSURE SCHEDULE/i.test(s0)) return [];
+  const s = s0.toUpperCase().replace(/[\u2013\u2014\u2212]/g, '-');
+  // 第 4 条"Additional Inspection"只是检查窗口，不属于跑道关闭时段
+  const cut = s.search(/\b4\s*[.)]\s*(?:ADDN|ADDITIONAL)/);
+  const body = cut > 0 ? s.slice(0, cut) : s;
+  const marks = [...body.matchAll(/RWY\s*(\d{1,2}[LRC]?(?:\s*\/\s*\d{1,2}[LRC]?)?)/g)];
+  const out = [];
+  marks.forEach((m, i) => {
+    const rwys = m[1].replace(/\s+/g, '');
+    const seg = body.slice(m.index, i + 1 < marks.length ? marks[i + 1].index : body.length);
+    const wins = [];
+    const re = /(\d{2})(\d{2})\s*-\s*(\d{2})(\d{2})\s*UTC([\s\S]*?)(?=\d{4}\s*-\s*\d{4}\s*UTC|$)/gi;
+    let w;
+    while ((w = re.exec(seg)) !== null) {
+      const ctx = w[5] || '';
+      const dayM = ctx.match(/\b(MON|TUE|WED|THU|FRI|SAT|SUN)\b/gi) || [];
+      let days = new Set(dayM.map(x => SCHED_DOW.indexOf(x.toUpperCase())));
+      if (/\b(DLY|DAILY)\b/i.test(ctx)) days = new Set([0, 1, 2, 3, 4, 5, 6]);
+      if (!days.size) continue;
+      wins.push({ a: (+w[1]) * 60 + (+w[2]), b: (+w[3]) * 60 + (+w[4]), days });
+    }
+    if (wins.length) out.push({ rwys, wins });
+  });
+  return out;
+}
+
+// 单条跑道的 UTC 时段 → BJT（跨日标注"次日"、星期随 +8h 平移）
+function closureBjtWindows(wins) {
+  const pad = x => String(x).padStart(2, '0');
+  return wins.map(w => {
+    let a = w.a + 480, b = w.b + 480;
+    const shift = Math.floor(a / 1440);
+    a %= 1440; b %= 1440;
+    const days = [...w.days].map(d => (d + shift) % 7).sort((x, y) => x - y);
+    const label = w.days.size === 7 ? '每日' : days.map(d => SCHED_CN[d]).join('/');
+    const end = (b < a ? '次日' : '') + pad(Math.floor(b / 60)) + pad(b % 60);
+    return `${label} ${pad(Math.floor(a / 60))}${pad(a % 60)}-${end}`;
+  }).join('、');
+}
+
+// 分跑道关闭摘要（BJT），例：14L/32R 周一/周四/周日 2330-次日0600、周一 1100-1200；…
+function runwayClosureSummary(desc) {
+  const det = runwayClosureDetail(desc);
+  if (!det.length) return '';
+  return '跑道计划性关闭（BJT）：' + det.map(d => `${d.rwys} ${closureBjtWindows(d.wins)}`).join('；');
+}
+
+// 本次起飞/落地是否落在各跑道关闭时段内
+function closureVerdict(desc, fw) {
+  try {
+    const det = runwayClosureDetail(desc);
+    if (!det.length || !fw) return '';
+    const pad = x => String(x).padStart(2, '0');
+    const hit = [];
+    for (const d of det) {
+      const txt = d.wins.map(w => {
+        const hh = `${pad(Math.floor(w.a / 60))}${pad(w.a % 60)}-${pad(Math.floor(w.b / 60))}${pad(w.b % 60)}`;
+        return `${hh} ${[...w.days].map(i => SCHED_DOW[i]).join(' ')}`;
+      }).join(' AND ');
+      if (scheduleOverlapsFlight(txt, fw.start, fw.end)) hit.push(d.rwys);
+    }
+    const when = `本次${fw.label} ${fw.hhmm}BJT`;
+    if (hit.length) return `；⚠ ${when} 落在 ${hit.join('、')} 关闭时段内，注意可用跑道`;
+    return `；${when} 不在上述关闭时段`;
+  } catch (e) { return ''; }
+}
+
+// 渲染时按机场写入本次航班时间窗（供关闭时段比对使用）
+let CURRENT_FW = {};
+
 // NOTAM 有效期与本次航班时段是否有交集 (缺时间信息时保守视为生效)
 function notamOverlapsFlight(notam, fw) {
   if (!fw) return true;
@@ -2114,6 +2187,8 @@ function notamSummaryText(n, fallback) {
   // 生效时段随摘要一起显示：避免"几周连续关闭"的误解（D) 项为 UTC，PIB 正文为北京时间）
   const withSchedule = s => {
     let out = String(s || '');
+    // 已按跑道列出 BJT 时段的关闭通告：不再追加合并后的时间段，避免"哪条跑道哪几天"被抹平
+    if (/跑道计划性关闭（BJT）/.test(out)) return out;
     let sched = '';
     try {
       sched = (n && (n.schedule_cn || (n.schedule ? scheduleCn(n.schedule, true) : ''))) || '';
@@ -2156,8 +2231,14 @@ function notamSummaryText(n, fallback) {
                  // 中文滑行道关闭/NAIP 机位规定被 AI 压成泛化描述
                  || (rule.includes('关闭') && !ai.includes('关闭') && !ai.includes('CLSD'))
                  || (rule.includes('滑行道入口') && !ai.includes('入口'))
-                 || (rule.includes('引导车') && !ai.includes('引导'));
-    if (generic || lostKey) return toBjtText(withSchedule(rule));
+                 || (rule.includes('引导车') && !ai.includes('引导'))
+                 // 周期关闭必须保留"哪条跑道哪几天"，AI 若只写合并时段则用规则
+                 || (rule.includes('跑道计划性关闭（BJT）') && !/（BJT）：/.test(ai));
+    // 周期关闭：无论用规则还是 AI 摘要，都补上"本次起飞/落地是否落在关闭时段"
+    const closureTail = (n && n._fw && rule.includes('跑道计划性关闭'))
+      ? closureVerdict(n.desc, n._fw) : '';
+    if (generic || lostKey) return toBjtText(withSchedule(rule + closureTail));
+    return toBjtText(withSchedule((ai || rule) + closureTail));
   }
   return toBjtText(withSchedule(ai || rule));
 }
@@ -2331,6 +2412,22 @@ function renderResult(data) {
   const wxSeed = {};
   wxSeed[data.dep] = wxBrief(data.dep, '起飞', data.dep_wx);
   if (data.arr !== data.dep) wxSeed[data.arr] = wxBrief(data.arr, '落地', data.arr_wx);
+
+  // 本次航班时间窗（BJT → UTC ms），供关闭时段比对
+  const bjtMs = (ds, hm) => {
+    const m = String(ds || '').match(/(\d{4})-(\d{2})-(\d{2})/);
+    const t = String(hm || '').match(/(\d{1,2}):?(\d{2})/);
+    if (!m || !t) return null;
+    return Date.UTC(+m[1], +m[2] - 1, +m[3], +t[1] - 8, +t[2]);
+  };
+  const H = 3600000;
+  CURRENT_FW = {};
+  const depMs = bjtMs(data.date, data.dep_time);
+  if (depMs != null) CURRENT_FW[data.dep] = { start: depMs - H, end: depMs + 3 * H, label: '起飞', hhmm: data.dep_time };
+  const arrMs = bjtMs(data.arr_date || data.date, data.arr_time);
+  if (arrMs != null && data.arr !== data.dep) {
+    CURRENT_FW[data.arr] = { start: arrMs - H, end: arrMs + 3 * H, label: '落地', hhmm: data.arr_time };
+  }
 
   const arrDateLabel = data.arr_date && data.arr_date !== data.date ? `(${data.arr_date})` : '';
   html += `<div class="flight-line"><span>✈</span> FLT | ${data.date} | ${data.dep} ${data.dep_time}BJT DEP → ${data.arr} ${data.arr_time}BJT ARR ${arrDateLabel}</div>`;
@@ -2586,8 +2683,9 @@ function renderNotamSection(notamData, icao, name) {
     const s = notamSummaryText(n, fallback);
     return escapeHtml(s) + (formatValidity(n) ? ' | ' + escapeHtml(formatValidity(n)) : '');
   };
-  // 每条通告：点击展开/收起 E) 原文
+  // 每条通告：点击展开/收起 E) 原文；并记录该机场本次航班时间窗（关闭时段比对用）
   const notamRow = (n, level, fallback) => {
+    n._fw = CURRENT_FW[icao] || null;
     const cls = lineCls(level);
     const raw = n.desc ? `<div class="notam-raw">${escapeHtml(n.desc)}</div>` : '';
     return `<div class="section-line ${cls} notam-row" title="点击查看原文" onclick="toggleNotamRaw(this)">` +
@@ -2640,7 +2738,9 @@ function summarizeAipSup(desc) {
       if (!rwys.includes(m[1])) rwys.push(m[1]);
     }
     if (/RUNWAY CLOSURE SCHEDULE/.test(d)) {
-      // 周期性窗口由 withSchedule 追加（BJT），不再写死"每周固定时段，详见原文"
+      // 分跑道给出"哪条跑道 哪个星期 哪个时段（BJT）"，避免把所有跑道时段混成一句
+      const per = runwayClosureSummary(desc);
+      if (per) return per;
       return `跑道计划性关闭：${rwys.length ? rwys.join('、') : '详见原文'}`;
     }
     if (/APCH\s+LGT/.test(d) && /CAT\s*1|CAT\s*I\b|DOWNGRADE/.test(d)) {
@@ -3287,7 +3387,7 @@ function summarizeFlightCheck(desc) {
   else if (!rwys.length) fac.push('导航台');
   const dm = s.match(/(\d{1,2})月(\d{1,2})日\s*至\s*(?:次年)?(\d{1,2})月(\d{1,2})日/);
   const when = dm ? `（${+dm[1]}/${+dm[2]}–${+dm[3]}/${+dm[4]}）` : '';
-  return `飞行校验${when}：${fac.join('、')}；校验期间不提供使用，恢复以航行通告为准`;
+  return `飞行校验${when}：${fac.join('、')}；仅校验期间可能短时不可用，非持续关闭/故障，以实际通告为准`;
 }
 
 function summarizeNav(desc) {

@@ -1163,12 +1163,13 @@ def parse_jep_notams(text):
                 eff = f'{start_s[:4]}-{start_s[4:6]}-{start_s[6:8]} {start_s[8:10]}:{start_s[10:12]} UTC'
             # 一条通告可对应多个机场/情报区（公司 PIB 常见 "WIIF WMFC X1501/26"）
             sched, sched_utc, sched_cn = _derive_schedule(desc)
+            is_fc = bool(re.search(r'飞行校验|校验计划|FLIGHT\s+(?:CHECK|CALIBRATION)', desc, re.I))
             for icao in codes:
                 result.setdefault(icao, []).append({
                     'id': nid, 'q_code': '', 'priority': '5',
                     'effective': eff, 'expires': expires, 'desc': desc,
                     'schedule': sched, 'schedule_utc': sched_utc,
-                    'schedule_cn': sched_cn,
+                    'schedule_cn': sched_cn, 'flight_check': is_fc,
                     'expired': check_notam_expired(expires, nid),
                     'not_yet_effective': check_notam_future(eff, nid),
                     'manual': True, 'jep': True,
@@ -2166,6 +2167,8 @@ AGENT_SYSTEM_PROMPT = """你是航空运行方向的 WX / TAF / NOTAM 判读智�
   · 障碍物数据：AMEND EXISTING ID / OBSTACLE DATASET 修订 →「障碍物信息更新（AIP 障碍物数据）」，不要写成新增塔吊。
   · 清单式通告（编号 1./2./3. 多条）：必须逐条译出，禁止只写第一条或只写「X 关闭」。例：1.TWY B,D8,D9. 2.TWY C9,P CLSD BTN TWY C AND TWY D. 3.TWY D BTN TWY P AND TWY J. 4.TWY J WEST OF TWY D →「C9/P (C-D) 关闭；D (P-J) 关闭；J (D 以西) 关闭」。
   · 翼展限制：FLW TWY ONLY AVBL FOR ACFT WITH WINGSPAN LESS THAN 65M →「仅翼展<65M 可用：B/D8/D9」；未关闭的不要写成「关闭」。
+  · 飞行校验计划（校验 RWYxx ILS/DME、助航灯光、VOR/DME 等）：写成「飞行校验（起止日期）：涉及设施；仅校验期间可能短时不可用，非持续关闭/故障」，严禁写成「RWYxx 关闭」或「设备不工作」，也不得据此推断跑道关闭。
+  · 周期性跑道关闭（Runway Closure Schedule）：必须分跑道写「跑道：星期 时段（BJT）」，并点明本次起飞/落地时刻是否落在时段内；不得把多条跑道合并成「每日 xx-xx」。
   · 滑行道灯光：TWY T CL LGT CLSD DUE TO WIP →「T 中线灯关闭（施工）」；EDGE LINE LIGHTS →「边灯关闭」；不得写成「滑行道关闭」。
   · 新跑道未启用：THE NEW RWY07/25 NOT IN USE, EXERCISE CAUTION… →「新跑道 07/25 未启用，起降注意」。
   · 热滑/除冰程序：HOT TAXI/WARM-UP/DE-ICING… ADVISE THE CONTROLLER… →「热滑/暖机/除冰作业需提前告知管制」。
@@ -2401,6 +2404,11 @@ def _agent_notam_block(label, icao, nd, fw=None):
                 skipped += 1
         active = kept
     warn = nd.get('source_warning') or ''
+    # 飞行校验计划：只表示校验期间可能短时不可用，不是持续关闭/故障。
+    # 不送入模型判读（避免被写成"跑道关闭/设备不工作"），由规则引擎在界面给出。
+    fc = [n for n in active if n.get('flight_check')]
+    if fc:
+        active = [n for n in active if not n.get('flight_check')]
     head = f'【NOTAM {label} {icao}，本航班时段内 {len(active)} 条' + (f'；{warn}' if warn else '') + '】'
     rows = []
     ordered = sorted(active, key=lambda n: classify_notam(dict(n)) == 'LOW')
@@ -2420,6 +2428,9 @@ def _agent_notam_block(label, icao, nd, fw=None):
         else:
             win = '航班时段'
         rows.append(f'（另有 {skipped} 条未过期通告不在本航班时段（{win}），已省略，无需判读）')
+    if fc:
+        rows.append(f'（另有 {len(fc)} 条飞行校验计划通告，仅表示校验期间可能短时不可用，'
+                    f'不写入 notes/factors/conclusion，界面按规则引擎展示）')
     return head + '\n' + '\n'.join(rows), sent
 
 def _agent_fir_notam_block(dep_nd, arr_nd, dep, arr, dep_win, arr_win):
