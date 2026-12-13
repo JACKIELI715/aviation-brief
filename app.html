@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-11-18">
+<meta name="app-build" content="2026-12-11-22">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -839,7 +839,13 @@ function toggleSettings() {
 }
 
 // ═══════════════════════ 工具函数 ═══════════════════════
-document.getElementById('date').value = new Date().toISOString().split('T')[0];
+// 默认出发日期 = 明天（本地时区）
+(function () {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  document.getElementById('date').value =
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+})();
 
 function quickFill(dep, arr, dep_time, arr_time) {
   document.getElementById('dep').value = dep;
@@ -965,6 +971,93 @@ function notamTimeToMs(s, isEnd, offsetMs) {
   return null;
 }
 
+// ── 通告生效时段（ICAO D) 项 / 公司 PIB 正文里的时间表）──
+const SCHED_DOW = ['MON','TUE','WED','THU','FRI','SAT','SUN'];
+const SCHED_CN = ['周一','周二','周三','周四','周五','周六','周日'];
+
+function parseNotamSchedule(text) {
+  const s = String(text || '').toUpperCase().replace(/[()]/g, ' ').trim();
+  if (!s) return [];
+  const parts = [];
+  for (const seg of s.split(/\s+AND\s+|;/)) {
+    const mt = seg.match(/(\d{2})(\d{2})\s*-\s*(\d{2})(\d{2})/);
+    if (!mt) continue;
+    const a = (+mt[1]) * 60 + (+mt[2]);
+    const b = (+mt[3]) * 60 + (+mt[4]);
+    let days = new Set();
+    for (const d of (seg.match(/\b(MON|TUE|WED|THU|FRI|SAT|SUN)\b/g) || [])) days.add(SCHED_DOW.indexOf(d));
+    const mr = seg.match(/\b(MON|TUE|WED|THU|FRI|SAT|SUN)\s*(?:-|THRU|TO)\s*(MON|TUE|WED|THU|FRI|SAT|SUN)\b/);
+    if (mr) {
+      const i1 = SCHED_DOW.indexOf(mr[1]), i2 = SCHED_DOW.indexOf(mr[2]);
+      days = new Set(i1 <= i2
+        ? Array.from({ length: i2 - i1 + 1 }, (_, k) => i1 + k)
+        : Array.from({ length: 7 - i1 }, (_, k) => i1 + k).concat(Array.from({ length: i2 + 1 }, (_, k) => k)));
+    }
+    if (!days.size) for (let i = 0; i < 7; i++) days.add(i);
+    parts.push([a, b, days]);
+  }
+  return parts;
+}
+
+// toBjt=true 用于 FAA 的 D) 项（UTC）；公司 PIB 正文已是北京时间，用 false
+function scheduleCn(text, toBjt) {
+  const parts = parseNotamSchedule(text);
+  if (!parts.length) return '';
+  const groups = new Map();
+  for (const p of parts) {
+    let a = p[0], b = p[1], days = p[2];
+    if (toBjt) {
+      const a2 = a + 480, b2 = b + 480, shift = Math.floor(a2 / 1440);
+      a = a2 % 1440; b = b2 % 1440;
+      if (shift) days = new Set([...days].map(d => (d + shift) % 7));
+    }
+    const key = a + '-' + b;
+    if (!groups.has(key)) groups.set(key, { a, b, days: new Set() });
+    const g = groups.get(key);
+    for (const d of days) g.days.add(d);
+  }
+  const pad = x => String(x).padStart(2, '0');
+  const out = [];
+  for (const g of groups.values()) {
+    const hhmm = `${pad(Math.floor(g.a / 60))}${pad(g.a % 60)}-${pad(Math.floor(g.b / 60))}${pad(g.b % 60)}`;
+    const label = g.days.size === 7 ? '每日' : [...g.days].sort((x, y) => x - y).map(d => SCHED_CN[d]).join('/');
+    out.push(`${label} ${hhmm}`);
+  }
+  return out.join('，');
+}
+
+// 从公司 PIB 正文中提取 "0145-0530 WED, FRI AND 0130-0530 MON" 这类时间表
+function scheduleFromDesc(desc) {
+  const s = String(desc || '');
+  const DAY = '(?:MON|TUE|WED|THU|FRI|SAT|SUN)';
+  const re = new RegExp('\\d{4}\\s*-\\s*\\d{4}\\s+(?:DLY\\b|DAILY\\b|' + DAY +
+    '(?:\\s*[,/]?\\s*(?:AND\\s+)?' + DAY + ')*)', 'gi');
+  const hits = s.match(re);
+  if (!hits) return '';
+  return hits.map(x => x.replace(/\s+/g, ' ').trim()
+    .replace(/\s+AND$/i, '').replace(/[\s,]+$/, '')).filter(Boolean).join(' AND ');
+}
+
+// D) 时间表（UTC）是否与 [startMs, endMs] 相交
+function scheduleOverlapsFlight(text, startMs, endMs) {
+  const parts = parseNotamSchedule(text);
+  if (!parts.length) return null;
+  const d0 = new Date(startMs);
+  const total = Math.min(10, Math.floor((endMs - startMs) / 86400000) + 1);
+  for (let i = 0; i < total; i++) {
+    const day = new Date(Date.UTC(d0.getUTCFullYear(), d0.getUTCMonth(), d0.getUTCDate() + i));
+    const wd = (day.getUTCDay() + 6) % 7;           // 周一=0
+    for (const p of parts) {
+      if (!p[2].has(wd)) continue;
+      const ws = day.getTime() + p[0] * 60000;
+      const dur = p[1] >= p[0] ? p[1] - p[0] : p[1] + 1440 - p[0];
+      const we = ws + dur * 60000;
+      if (ws <= endMs && we >= startMs) return true;
+    }
+  }
+  return false;
+}
+
 // NOTAM 有效期与本次航班时段是否有交集 (缺时间信息时保守视为生效)
 function notamOverlapsFlight(notam, fw) {
   if (!fw) return true;
@@ -973,7 +1066,13 @@ function notamOverlapsFlight(notam, fw) {
   const e = notamTimeToMs(notam.expires, true, off);
   const start = s == null ? -Infinity : s;
   const end = e == null ? Infinity : e;
-  return start <= fw.end && end >= fw.start;
+  if (!(start <= fw.end && end >= fw.start)) return false;
+  // D) 时间表：整体有效期相交不代表时段内生效
+  if (notam.schedule) {
+    const hit = scheduleOverlapsFlight(notam.schedule, fw.start, fw.end);
+    if (hit === false) return false;
+  }
+  return true;
 }
 
 // NOTAM过期检查 (JS版) — 按系列基准换算 (C/K 为北京时)
@@ -1775,13 +1874,15 @@ function parseFaaNotams(json) {
     const raw = it.icaoMessage || it.traditionalMessage || it.text || '';
     let nid = it.notamNumber || '';
     let qCode = (it.qCode || '').trim().toUpperCase();
-    let eff = '', exp = '', desc = '';
+    let eff = '', exp = '', desc = '', sched = '';
     if (raw) {
       let m = raw.match(/Q\)\s*[A-Z]{4}\/([A-Z]{5})/);
       if (m && !qCode) qCode = m[1];
       m = raw.match(/B\)\s*(\d{10})/); if (m) eff = faaTimeToExpires(m[1]);
       m = raw.match(/C\)\s*(\d{10})/); if (m) exp = faaTimeToExpires(m[1]);
       else if (/C\)\s*(PERM|UFN)/i.test(raw)) exp = 'PERMANENT';
+      m = raw.match(/D\)\s*([\s\S]+?)(?=\s*[EFGR]\)|$)/);
+      if (m) sched = m[1].replace(/\s+/g, ' ').trim();
       m = raw.match(/E\)\s*([\s\S]+?)(?=\s*[FGR]\)|$)/);
       if (m) desc = m[1].replace(/\s+/g, ' ').trim();
     }
@@ -1794,7 +1895,9 @@ function parseFaaNotams(json) {
                .replace(/\s+/g, ' ').trim();
     if (!nid) { const mi = raw.match(/([A-Z]\d{3,4}\/\d{2})/); nid = mi ? mi[1] : ''; }
     out.push({ id: nid, q_code: qCode, priority: '5', effective: eff,
-               expires: exp, desc, expired: notamExpired(exp, nid), online: true });
+               expires: exp, desc, schedule: sched,
+               schedule_cn: sched ? scheduleCn(sched, true) : '',
+               expired: notamExpired(exp, nid), online: true });
   }
   return out;
 }
@@ -1939,6 +2042,23 @@ function notamSummaryText(n, fallback) {
   let rule = '';
   try { rule = String(fallback((n && n.desc) || '') || ''); } catch (e) { rule = ''; }
   const ai = String((n && n.ai_summary) || '');
+  // 生效时段随摘要一起显示：避免"几周连续关闭"的误解（D) 项为 UTC，PIB 正文为北京时间）
+  const withSchedule = s => {
+    let out = String(s || '');
+    let sched = '';
+    try {
+      sched = (n && (n.schedule_cn || (n.schedule ? scheduleCn(n.schedule, true) : ''))) || '';
+      if (!sched) {
+        const fromDesc = scheduleFromDesc(n && n.desc);
+        if (fromDesc) sched = scheduleCn(fromDesc, false);
+      }
+    } catch (e) { sched = ''; }
+    if (sched && out) {
+      const win = sched.match(/\d{4}-\d{4}/);
+      if (!win || !out.includes(win[0])) out += `（${sched}）`;
+    }
+    return out;
+  };
   if (rule && !/详见原文|低影响|无法归类/.test(rule)) {
     const generic = !ai || /详见原文|低影响通告|无法归类/.test(ai);
     // AI 摘要丢失了规则已识别的关键信息（如把障碍灯译成"临时障碍物"）→ 用规则摘要
@@ -1958,9 +2078,9 @@ function notamSummaryText(n, fallback) {
                  || (rule.includes('关闭') && !ai.includes('关闭') && !ai.includes('CLSD'))
                  || (rule.includes('滑行道入口') && !ai.includes('入口'))
                  || (rule.includes('引导车') && !ai.includes('引导'));
-    if (generic || lostKey) return rule;
+    if (generic || lostKey) return toBjtText(withSchedule(rule));
   }
-  return ai || rule;
+  return toBjtText(withSchedule(ai || rule));
 }
 
 function condenseNotams(items, sumFn, max) {
@@ -1986,6 +2106,72 @@ function groupByAirport(items, icaos) {
     .map((t, i) => ({ t, i, k: key(t) }))
     .sort((a, b) => (a.k - b.k) || (a.i - b.i))
     .map(x => x.t);
+}
+
+// AI 文本若带 UTC 时间，统一换算成北京时间（含跨日标注）
+function toBjtText(s) {
+  const txt = String(s || '');
+  const conv = (h, m) => {
+    let t = (+h) * 60 + (+m) + 480;
+    const cross = t >= 1440;
+    t %= 1440;
+    return { hm: `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`, cross };
+  };
+  let out = txt.replace(/(\d{1,2})[:.]?(\d{2})\s*[-~至]\s*(\d{1,2})[:.]?(\d{2})\s*(?:UTC|Z)\b/gi,
+    (m, h1, m1, h2, m2) => {
+      const a = conv(h1, m1), b = conv(h2, m2);
+      return `${(a.cross || b.cross) ? '次日' : ''}${a.hm}-${b.hm} BJT`;
+    });
+  out = out.replace(/\b(\d{1,2})[:.]?(\d{2})\s*(?:UTC|Z)\b/gi, (m, h, mm) => {
+    const a = conv(h, mm);
+    return `${a.cross ? '次日' : ''}${a.hm} BJT`;
+  });
+  return out.replace(/\bUTC\b/g, 'BJT');
+}
+
+// 结论行归并：同一机场只保留一行 ZGGG：…，机场内按严重程度排序（天气→跑道/导航→地面→鸟情障碍）
+function organizeConclusion(items, icaos) {
+  const rank = t => {
+    const s = String(t).toUpperCase();
+    if (/起飞|落地|TAF|能见度|低云|降[水雨雪]|雷|雾|风|WX|VIS/.test(s)) return 0;
+    // 跑道关闭 > 盲降/进近程序 > 一般导航台 > 地面 > 鸟情障碍
+    const rwyClosed = /(?:RWY|跑道)\s*\d{1,2}[LRC]?(?:\s*\/\s*\d{1,2}[LRC]?)?\s*(?:关闭|CLSD|CLOSED|不可用|U\/S)/.test(s)
+      || /跑道[^；;]{0,6}(?:关闭|CLSD)/.test(s);
+    if (rwyClosed) return 1;
+    if (/ILS|LOC|GP|下滑|盲降|进近|SID|STAR|程序/.test(s)) return 2;
+    if (/VOR|DME|NDB|导航台|导航设施/.test(s)) return 3;
+    if (/滑行|TWY|TXL|机位|STAND|APRON|停机位|地面/.test(s)) return 4;
+    if (/鸟|障碍|塔吊|CRANE|OBST/.test(s)) return 5;
+    return 6;
+  };
+  const order = (icaos || []).filter(Boolean);
+  const buckets = new Map();
+  const globals = [];
+  for (const raw of items) {
+    const m = String(raw).match(/^([A-Z]{4})(?:\s*(?:起飞|落地|地面|区域))?\s*[：:]\s*([\s\S]+)$/);
+    if (!m) { globals.push(String(raw)); continue; }
+    const icao = m[1];
+    if (!buckets.has(icao)) buckets.set(icao, []);
+    for (const p of m[2].split(/[；;]/)) {
+      const t = p.trim();
+      if (t) buckets.get(icao).push(t);
+    }
+  }
+  const ids = [...new Set([...order.filter(c => buckets.has(c)), ...buckets.keys()])];
+  const out = [];
+  for (const icao of ids) {
+    const seen = new Set();
+    const parts = buckets.get(icao).filter(t => {
+      const k = t.replace(/\s+/g, '');
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    parts.sort((a, b) => rank(a) - rank(b));
+    if (parts.length) out.push(`${icao}：${parts.join('；')}`);
+  }
+  globals.sort((a, b) => rank(a) - rank(b));
+  return globals.concat(out);
 }
 
 function notamConclusionText(nd) {
@@ -2193,9 +2379,9 @@ function renderResult(data) {
   if (aiConc && aiConc.risk) {
     risk = riskLevel(aiConc.risk);
     concCls = risk === 'HIGH' ? 'nogo' : (risk === 'MED' ? 'monitor' : 'go');
-    headerText = aiConc.headline || headerText;
-    let aiFactors = (aiConc.factors || []).slice();
-    const aiActions = (aiConc.actions || []).map(a => '→ ' + a);
+    headerText = toBjtText(aiConc.headline || headerText);
+    let aiFactors = (aiConc.factors || []).slice().map(toBjtText);
+    const aiActions = (aiConc.actions || []).map(a => '→ ' + toBjtText(a));
     // 兜底：AI factors 有条数上限（≤7），可能漏掉某机场的关键项 → 按通告逐条核对补齐
     // 关键项 = HIGH + MED + GND CHECK；已覆盖的判据：结论文字里出现了该通告编号，或出现了摘要中的设施/滑行道/跑道标识
     const keyTokens = s => (String(s).toUpperCase().match(/[A-Z0-9]{2,}(?:-\d+)?/g) || [])
@@ -2224,7 +2410,7 @@ function renderResult(data) {
       if (aiFactors.some(x => x.includes(fd.fir))) continue;
       aiFactors = aiFactors.concat([`${fd.fir} 区域：${t}`]);
     }
-    if (aiFactors.length || aiActions.length) bodyItems = groupByAirport(aiFactors, [data.dep, data.arr]).concat(aiActions);
+    if (aiFactors.length || aiActions.length) bodyItems = organizeConclusion(aiFactors, [data.dep, data.arr]).concat(aiActions);
   }
   html += `<div class="conclusion ${concCls}">
     <div class="conclusion-header ${concCls}">${tagHtml(risk)} 风险摘要 | ${escapeHtml(headerText)}</div>
@@ -2526,6 +2712,9 @@ function summarizeMed(desc) {
   // ── 中文滑行道关闭（区段/方位/整条）──
   const cnTwy = summarizeCnTwy(desc);
   if (cnTwy) return cnTwy;
+  // ── 清单式滑行道关闭（1.TWY A1-A10 2.TWY B1-B7...）──
+  const twyListMed = summarizeTwyList(desc);
+  if (twyListMed) return twyListMed;
   // ── 航展/飞行表演临时飞行控制区 ──
   if (/FLYING CONTROL AREA|FLIGHT DEMONSTRATIONS?|AIR ?SHOW/.test(d)) {
     if (/FLIGHT ROUTES?/.test(d) && /ADJUST|CHANGED/.test(d)) {
@@ -2691,7 +2880,9 @@ function summarizeTwyList(desc) {
     // 3) 方位：TWY X CLSD EAST OF TWY C / TWY F NORTH OF TWY N
     const dirM = c.match(/TWY\s+([A-Z0-9][A-Z0-9 ,/\-]*?)\s*(?:CLSD|CLOSED)?\s*(EAST|WEST|NORTH|SOUTH)\s+OF\s+(?:TWY\s+)?([A-Z0-9][\w-]*)/);
     if (rng) {
-      seg = `${rng[1]}–${rng[2]}`;
+      // B1-B7,B9-B12：逗号后还有编号，不能只取第一段
+      const names = twyNameList(c.replace(/^TWY\s+/i, ''));
+      seg = names.length > 1 ? twyNameText(names) : `${rng[1]}–${rng[2]}`;
     } else if (between && twyNameList(between[1]).length) {
       const stand = /STAND/.test(c);
       const e1 = stand && /^\d+$/.test(between[2]) ? `${between[2]} 号机位` : between[2];
@@ -3065,6 +3256,9 @@ function summarizeLow(desc) {
     const det = [f ? `${f[1]}MHz` : '', cs ? `呼号 ${cs[1]}` : ''].filter(Boolean).join('，');
     return `南航专用：需 Follow-me 引导时联系 HCC${det ? `（${det}）` : ''}`;
   }
+  // ── 导航设施测试/限用（LOW 桶也要给出中文）──
+  const navLow = summarizeNav(desc);
+  if (navLow) return navLow;
   // ── 公司专用 RAIM 监控说明 ──
   if (/RAIM/.test(d) && /SPECIAL FOR CHINA SOUTHERN|持续监控/.test(d)) {
     return '该机场 RAIM 预测持续可用（无其他通告说明不可用时段）';

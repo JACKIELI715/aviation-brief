@@ -665,6 +665,108 @@ def _notam_time_to_dt(s, is_end, offset=None):
                             int(m.group(4) or 23), int(m.group(5) or 59), tzinfo=timezone.utc) + off
     return None
 
+_SCHED_DOW = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN']
+_DAY_CN = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+
+def parse_notam_schedule(text):
+    """解析 ICAO D) 时间表，如 "1745-2130 TUE,THU AND 1730-2130 SUN"。
+    返回 [(start_min, end_min, {weekday...})]；无法解析返回 []。"""
+    s = (text or '').upper().replace('(', ' ').replace(')', ' ').strip()
+    if not s:
+        return []
+    parts = []
+    for seg in re.split(r'\s+AND\s+|;', s):
+        mt = re.search(r'(\d{2})(\d{2})\s*-\s*(\d{2})(\d{2})', seg)
+        if not mt:
+            continue
+        a = int(mt.group(1)) * 60 + int(mt.group(2))
+        b = int(mt.group(3)) * 60 + int(mt.group(4))
+        days = {_SCHED_DOW.index(d) for d in re.findall(
+            r'\b(MON|TUE|WED|THU|FRI|SAT|SUN)\b', seg)}
+        mr = re.search(r'\b(MON|TUE|WED|THU|FRI|SAT|SUN)\s*(?:-|THRU|TO)\s*'
+                       r'(MON|TUE|WED|THU|FRI|SAT|SUN)\b', seg)
+        if mr:
+            i1, i2 = _SCHED_DOW.index(mr.group(1)), _SCHED_DOW.index(mr.group(2))
+            days = (set(range(i1, i2 + 1)) if i1 <= i2
+                    else set(range(i1, 7)) | set(range(0, i2 + 1)))
+        if not days:
+            days = set(range(7))
+        parts.append((a, b, days))
+    return parts
+
+def schedule_cn(text, to_bjt=True):
+    """D) 时间表 → 中文（默认换算为北京时间，星期随跨日顺延）。"""
+    parts = parse_notam_schedule(text)
+    if not parts:
+        return ''
+    groups, order = {}, []
+    for a, b, days in parts:
+        if to_bjt:
+            a2, b2 = a + 480, b + 480
+            shift = a2 // 1440
+            a, b = a2 % 1440, b2 % 1440
+            if shift:
+                days = {(d + shift) % 7 for d in days}
+        key = (a, b)
+        if key not in groups:
+            groups[key] = set()
+            order.append(key)
+        groups[key] |= days
+    out = []
+    for a, b in order:
+        ds = groups[(a, b)]
+        hhmm = f'{a // 60:02d}{a % 60:02d}-{b // 60:02d}{b % 60:02d}'
+        label = ('每日' if len(ds) == 7
+                 else '/'.join(_DAY_CN[d] for d in sorted(ds)))
+        out.append(f'{label} {hhmm}')
+    return '，'.join(out)
+
+def _schedule_from_desc(desc):
+    """公司 PIB 正文首部的时段行（北京时间），如 "0145-0530 WED, FRI AND 0130-0530 MON"。"""
+    day = r'(?:MON|TUE|WED|THU|FRI|SAT|SUN)'
+    hits = re.findall(r'\d{4}\s*-\s*\d{4}\s+(?:DLY\b|DAILY\b|'
+                      + day + r'(?:\s*[,/]?\s*(?:AND\s+)?' + day + r')*)',
+                      desc or '', re.I)
+    if not hits:
+        return ''
+    out = []
+    for h in hits:
+        h = re.sub(r'\s+', ' ', h).strip()
+        h = re.sub(r'\s+AND$', '', h, flags=re.I).rstrip(' ,')
+        if h:
+            out.append(h)
+    return ' AND '.join(out)
+
+def schedule_overlaps_flight(text, fw_start, fw_end, utc=True):
+    """时间表与飞行窗口是否相交；utc=False 表示时间表为北京时间（公司 PIB）。"""
+    parts = parse_notam_schedule(text)
+    if not parts:
+        return None
+    if not utc:
+        conv = []
+        for a, b, days in parts:
+            a2, b2 = a - 480, b - 480
+            shift = a2 // 1440
+            a, b = a2 % 1440, b2 % 1440
+            if shift:
+                days = {(d + shift) % 7 for d in days}
+            conv.append((a, b, days))
+        parts = conv
+    d0 = fw_start.astimezone(timezone.utc).date()
+    d1 = fw_end.astimezone(timezone.utc).date()
+    span = min((d1 - d0).days, 10)
+    for i in range(span + 1):
+        day = d0 + timedelta(days=i)
+        for a, b, days in parts:
+            if day.weekday() not in days:
+                continue
+            ws = datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(minutes=a)
+            dur = (b - a) if b >= a else (b + 1440 - a)
+            we = ws + timedelta(minutes=dur)
+            if ws <= fw_end and we >= fw_start:
+                return True
+    return False
+
 def notam_overlaps_flight(notam, fw_start, fw_end):
     """True if the NOTAM validity window overlaps the flight window.
     Missing time info is treated conservatively as overlapping (active)."""
@@ -675,7 +777,15 @@ def notam_overlaps_flight(notam, fw_start, fw_end):
     e = _notam_time_to_dt(notam.get('expires'), True, off)
     start = s if s is not None else datetime.min.replace(tzinfo=timezone.utc)
     end = e if e is not None else datetime.max.replace(tzinfo=timezone.utc)
-    return start <= fw_end and end >= fw_start
+    if not (start <= fw_end and end >= fw_start):
+        return False
+    # D) 时间表：整体有效期相交不代表时段内生效，需再看具体星期/时段
+    if notam.get('schedule'):
+        hit = schedule_overlaps_flight(notam['schedule'], fw_start, fw_end,
+                                       notam.get('schedule_utc', True))
+        if hit is False:
+            return False
+    return True
 
 def classify_notam(notam, fw_start=None, fw_end=None):
     """Classify NOTAM into risk level (supports English ICAO + JEP Pro Chinese)."""
@@ -968,10 +1078,13 @@ def parse_jep_notams(text):
             if start_s and start_s[:4] not in ('0000',):
                 eff = f'{start_s[:4]}-{start_s[4:6]}-{start_s[6:8]} {start_s[8:10]}:{start_s[10:12]} UTC'
             # 一条通告可对应多个机场/情报区（公司 PIB 常见 "WIIF WMFC X1501/26"）
+            sched = _schedule_from_desc(desc)
             for icao in codes:
                 result.setdefault(icao, []).append({
                     'id': nid, 'q_code': '', 'priority': '5',
                     'effective': eff, 'expires': expires, 'desc': desc,
+                    'schedule': sched, 'schedule_utc': False,
+                    'schedule_cn': schedule_cn(sched, to_bjt=False) if sched else '',
                     'expired': check_notam_expired(expires, nid),
                     'not_yet_effective': check_notam_future(eff, nid),
                     'manual': True, 'jep': True,
@@ -1241,6 +1354,7 @@ def fetch_notams_faa(icao):
         nid = it.get('notamNumber') or ''
         q_code = (it.get('qCode') or '').strip().upper()
         eff, exp, desc = '', '', ''
+        sched = ''
         if raw:
             mq = re.search(r'Q\)\s*[A-Z]{4}/([A-Z]{5})', raw)
             if mq and not q_code:
@@ -1253,6 +1367,10 @@ def fetch_notams_faa(icao):
                 exp = _notam_time_to_expires(mc.group(1))
             elif re.search(r'C\)\s*(PERM|UFN)', raw, re.IGNORECASE):
                 exp = 'PERMANENT'
+            # D) 生效时段（每周/每日固定窗口），FAA 的 E) 正文里没有，必须单独取
+            md = re.search(r'D\)\s*([\s\S]+?)(?=\s*[EFGR]\)|$)', raw)
+            if md:
+                sched = re.sub(r'\s+', ' ', md.group(1)).strip()
             me = re.search(r'E\)\s*([\s\S]+?)(?=\s*[FGR]\)|$)', raw)
             if me:
                 desc = re.sub(r'\s+', ' ', me.group(1)).strip()
@@ -1291,6 +1409,7 @@ def fetch_notams_faa(icao):
         out.append({
             'id': nid, 'q_code': q_code, 'priority': '5',
             'effective': eff, 'expires': exp, 'desc': desc,
+            'schedule': sched, 'schedule_cn': schedule_cn(sched) if sched else '',
             'expired': check_notam_expired(exp, nid) if exp else False,
             'loc': ma.group(1) if ma else '',
             'fir': mf.group(1) if mf else '',
@@ -1923,8 +2042,8 @@ AGENT_SYSTEM_PROMPT = """你是航空运行方向的 WX / TAF / NOTAM 判读智�
 3. 只输出一个 JSON 对象，不要多余文字，不要代码块围栏。
 
 【NOTAM 分级规则】
-- HIGH：跑道关闭/缩短且机场无其他可用跑道（若仍有平行跑道可用则按 MED）、影响落地时段的关键导航设施失效（ILS/VOR/DME）、明确写明影响 RWY 的起飞性能或程序受限。
-- MED：跑道相关限制、滑行道/联络道关闭（整条或区段/部分关闭，只要关闭即 MED）、导航设备不可用（含 ILS/LOC/GP 下滑台/DME/VOR 等）、跑道灯光或进近灯光不可用、鸟类活动、明确写明影响性能的障碍物。
+- HIGH：跑道关闭/缩短且机场无其他可用跑道（若仍有平行跑道可用则按 MED）、明确写明影响 RWY 的起飞性能或程序受限、禁区/限制区覆盖起降场且限制运行高度。
+- MED：跑道相关限制、滑行道/联络道关闭（整条或区段/部分关闭，只要关闭即 MED）、导航设备不可用（含 ILS/LOC/GP 下滑台/DME/VOR 等。现实机场普遍有 RNP 或 VOR 进近，**任何单套 ILS/导航设备失效最高只判 MED，不得判 HIGH**，即使写"仅 ILS"也不是 HIGH）、跑道灯光或进近灯光不可用、鸟类活动、明确写明影响性能的障碍物。
 - GND CHECK：滑行道/联络道「非关闭类」限制：翼展/机型限制（不论阈值大小，含仅超大型机受限的情形）、转弯方向受限（TURN LEFT/RIGHT TO、不得左转/右转、仅限翼展）、滑行道中线灯/边灯/停止排灯关闭或失效（灯光不等于滑行道关闭）等；不包含任何关闭（关闭一律 MED）。表述要精炼且说明问题，例如「E↔J1 部分转弯方向受限」；你不知道实际滑行路线，不要臆断具体路线。
 - CHECK TIME：仅在特定时间窗口生效、且与本次航班时段相关的限制（如夜间关闭、按时段限用），提示机组核对时间。
 - LOW：机位/登机口关闭、未明写性能影响的障碍物/塔吊/施工/鸟情通报/设备测试等。
@@ -1973,7 +2092,7 @@ AGENT_SYSTEM_PROMPT = """你是航空运行方向的 WX / TAF / NOTAM 判读智�
 
 【结论】
 - risk 取 HIGH / MED / LOW（这是风险等级，不是放行结论）；不要输出 GO / NO-GO / MONITOR，也不要给出推迟、备降、取消等运行决策，放行与否由机组判断。
-- HIGH：存在影响起飞或落地的高风险项（如 WX 低于标准、关键导航失效、跑道关闭、禁区/限制区覆盖起降场且限制运行高度）；
+- HIGH：存在影响起飞或落地的高风险项（如 WX 低于标准、跑道关闭且无可用跑道、禁区/限制区覆盖起降场且限制运行高度）；导航设备（ILS/VOR/DME）失效最高 MED，不计入 HIGH；
   MED：有需关注项（如临时报告区/安保报备、无人机活动区、仅航路中段的限制区、需改航的空域限制）；LOW：无显著风险，区域导航台失效等一般不计入。
 - headline 一句话说明主要风险来源，例如「WMKK 落地时段有 TEMPO 雷雨、能见度 5000m，落地风险高」；不要出现「建议推迟/备降/可正常执行」。
 - factors 列关键依据（≤7 条）；同类必须合并，不要一条通告一行：
@@ -2192,6 +2311,8 @@ def _agent_notam_block(label, icao, nd, fw=None):
     ordered = sorted(active, key=lambda n: classify_notam(dict(n)) == 'LOW')
     for n in ordered[:AGENT_NOTAM_LIMIT]:
         desc = re.sub(r'\s+', ' ', n.get('desc') or '')[:AGENT_NOTAM_DESC]
+        if n.get('schedule'):
+            desc += f" [TIME: {n['schedule']}]"
         rows.append(f"{n.get('id', '')}|{classify_notam(dict(n))}|"
                     f"{(n.get('effective') or n.get('eff_from') or '')[:20]}"
                     f"~{(n.get('expires') or '')[:20]}|{desc}")
@@ -2222,6 +2343,8 @@ def _agent_fir_notam_block(dep_nd, arr_nd, dep, arr, dep_win, arr_win):
         rows = []
         for n in shown[:AGENT_NOTAM_LIMIT]:
             desc = re.sub(r'\s+', ' ', n.get('desc') or '')[:AGENT_NOTAM_DESC]
+            if n.get('schedule'):
+                desc += f" [TIME: {n['schedule']}]"
             rows.append(f"{n.get('id', '')}|{fd.get('fir', '')}"
                         f"|{n.get('cat') or 'MED'}|{desc}")
         blocks.append(f'【NOTAM 区域 {fd.get("fir", "")} FIR（已按航段筛选，{len(shown)} 条需判读）】\n'
@@ -2352,7 +2475,8 @@ def run_agent(params, cfg):
         '<DATA>',
         f"【航班】{dep} {ctx['date']} {ctx['dep_time']} BJT → "
         f"{arr} {ctx['arr_date']} {ctx['arr_time']} BJT；机型 C 类（翼展 <36m）",
-        f"起飞 {ctx['dep_utc']}；落地 {ctx['arr_utc']}",
+        "所有时间一律用北京时间（BJT）表述；DATA 中标注 UTC 的时间需 +8 小时后换算为 BJT，不要输出 UTC 字样",
+        f"（UTC 参考）起飞 {ctx['dep_utc']}；落地 {ctx['arr_utc']}",
         _agent_wx_line(f'【WX {dep} 起飞时段】', data.get('dep_wx')),
         _agent_wx_line(f'【WX {arr} 落地时段】', data.get('arr_wx')),
     ]
@@ -2490,10 +2614,19 @@ def _enforce_level_rules(desc, lvl):
     if (rwy_cls or twy_cls) and lvl in ('LOW', 'GND CHECK'):
         return 'MED'                                        # 关闭类一律 MED（含区段/部分关闭）
     nav_u_s = bool(re.search(r'\b(?:ILS|LOC|DME|VOR|NDB|LDA)\b|\bGP\b|GLIDE\s*(?:PATH|SLOPE)|下滑', d, re.I)
-                   and re.search(r'U/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|不提供使用|停用|不工作',
+                   and re.search(r'U/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|'
+                                 r'ON TEST|DO NOT USE|不提供使用|停用|不工作|测试|禁止使用',
                                  d, re.I))
-    if nav_u_s and lvl == 'LOW':
-        return 'MED'
+    if nav_u_s:
+        # 导航设备（ILS/VOR/DME）失效最高 MED：现实机场普遍可用 RNP/VOR 进近，
+        # 即使写"ALL ILS / ONLY RUNWAY"也不构成 HIGH；但同一通告另有跑道关闭时保留 AI 的 HIGH
+        rwy_shut = bool(re.search(
+            r'\b(?:RWY|RUNWAY)[^\n]{0,30}?(?:CLSD|CLOSED|关闭)|跑道[^\n]{0,12}?(?:关闭|CLSD)',
+            d, re.I))
+        if lvl == 'HIGH' and not rwy_shut:
+            return 'MED'
+        if lvl == 'LOW':
+            return 'MED'
     return lvl
 
 def apply_ai_judgments(brief, judgments):
