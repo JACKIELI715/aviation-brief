@@ -737,6 +737,52 @@ def _schedule_from_desc(desc):
             out.append(h)
     return ' AND '.join(out)
 
+def _schedule_from_aip_prose(desc):
+    """从 AIP RESTRICTION/SUPPLEMENT 散文里提取周期性时段（UTC）。
+    例：'BTN 1530-2200 UTC on every MON, THU, and SUN'、'BTN 0300-0400UTC ON EV MON'、
+        'BTN 0200 - 0430 UTC ... daily'。返回可被 parse_notam_schedule 解析的字符串；
+    仅当正文含 AIP RESTRICTION/SUPPLEMENT 时生效，避免误匹配普通报文。解析不到返回 ''。"""
+    s = desc or ''
+    if not re.search(r'AIP\s+(?:RESTRICTION|SUPPLEMENT)', s, re.I):
+        return ''
+    s = s.replace('\u2013', '-').replace('\u2014', '-').replace('\u2212', '-')
+    win_re = re.compile(r'(\d{4})\s*-\s*(\d{4})\s*UTC', re.I)
+    matches = list(win_re.finditer(s))
+    if not matches:
+        return ''
+    out = []
+    for i, m in enumerate(matches):
+        a, b = m.group(1), m.group(2)
+        nxt = matches[i + 1].start() if i + 1 < len(matches) else len(s)
+        ctx = s[m.end():nxt]
+        days = {_SCHED_DOW.index(d) for d in re.findall(r'\b(MON|TUE|WED|THU|FRI|SAT|SUN)\b', ctx, re.I)}
+        if re.search(r'\b(DLY|DAILY)\b', ctx, re.I):
+            days = set(range(7))
+        if not days:
+            continue
+        if len(days) == 7:
+            out.append(f'{a}-{b}')            # 无星期 → parse_notam_schedule 视为每日
+        else:
+            out.append(f'{a}-{b} ' + ' '.join(_SCHED_DOW[d] for d in sorted(days)))
+    return ' AND '.join(out) if out else ''
+
+def _derive_schedule(block):
+    """为粘贴通告推导 schedule。优先级：ICAO D)（UTC）→ AIP 散文（UTC）→ 公司 PIB 首部（BJT）。
+    返回 (schedule_str, is_utc, schedule_cn)；都取不到返回 ('', True, '')。"""
+    s = block or ''
+    md = re.search(r'D\)\s*([\s\S]+?)(?=\s*[EFG]\)|$)', s)
+    if md:
+        dtxt = re.sub(r'\s+', ' ', md.group(1)).strip()
+        if dtxt:
+            return dtxt, True, schedule_cn(dtxt, to_bjt=True)
+    prose = _schedule_from_aip_prose(s)
+    if prose:
+        return prose, True, schedule_cn(prose, to_bjt=True)
+    lead = _schedule_from_desc(s)
+    if lead:
+        return lead, False, schedule_cn(lead, to_bjt=False)
+    return '', True, ''
+
 def schedule_overlaps_flight(text, fw_start, fw_end, utc=True):
     """时间表与飞行窗口是否相交；utc=False 表示时间表为北京时间（公司 PIB）。"""
     parts = parse_notam_schedule(text)
@@ -978,7 +1024,38 @@ FIR_REPORT_RE = re.compile(r'REPORTING ZONE|SECURITY|SHALL REPORT|报告区|安�
 FIR_UAV_RE = re.compile(r'\bUAV\b|\bUAS\b|UA ACT|DRONE|UNMANNED|BALLOON|无人机|气球', re.I)
 FIR_REROUTE_RE = re.compile(r'AIRSPACE RESTRICTION|REROUTE|REROUTED|改航', re.I)
 
-def fir_notam_level(n):
+def aip_fir_route_relevance(desc, dep='', arr=''):
+    """AIP 航路/FPL 限制是否可能适用于本次起降对。
+    只在原文明确限定其他出港地、目的地或流量方向时降级；无法确定时保守保留 MED。"""
+    d = (desc or '').upper()
+    dep, arr = (dep or '').upper(), (arr or '').upper()
+    if re.search(r'\bB470\b', d) and 'SINGAPORE FIR TO JAKARTA FIR' in d:
+        # B470 条款服务新加坡→雅加达及以远；吉隆坡落地不属于该流量。
+        indonesia = {'WICC', 'WIHH', 'WIII', 'WAHH', 'WAHS', 'WIKK', 'WICA', 'WAHI'}
+        if arr not in indonesia:
+            return False
+    if re.search(r'\bR467\b', d) and 'FROM SINGAPORE/JOHOR BAHRU' in d:
+        if dep not in {'WSSS', 'WSSL', 'WSAT', 'WSAG', 'WMKJ'}:
+            return False
+    if re.search(r'\bP628\b', d) and 'WESTBOUND' in d and 'ATFM' in d:
+        # 经吉隆坡 FIR 过境赴南亚/中东/欧洲，不是吉隆坡/梳邦落地。
+        if arr in {'WMKK', 'WMSA'}:
+            return False
+    if re.search(r'\bM635\b|\bM774\b', d) and 'OVERFLYING SINGAPORE' in d:
+        # 从北方飞吉隆坡/梳邦不会先飞越其南方的新加坡；无法取得坐标时保守保留。
+        if arr in {'WMKK', 'WMSA'}:
+            ca, cb = resolve_coords(dep), resolve_coords(arr)
+            if ca and cb and ca[0] > cb[0]:
+                return False
+    if re.search(r'\bG334\b', d) and 'KOTA KINABALU' in d:
+        peninsula_kk = ((dep.startswith('WM') and arr.startswith('WB'))
+                        or (dep.startswith('WB') and arr.startswith('WM')))
+        # 其余条款仅约束 G334 上“非 WMKK 起降”的非 PBN/RVSM 飞机。
+        if not peninsula_kk and (dep == 'WMKK' or arr == 'WMKK'):
+            return False
+    return True
+
+def fir_notam_level(n, dep='', arr=''):
     """按“对本航段的实际影响”定级；几何信息由 collect_fir_notams 预先算好。"""
     desc = (n.get('desc') or '')
     q = (n.get('q_code') or '').upper()[:5]
@@ -1001,12 +1078,12 @@ def fir_notam_level(n):
         return 'MED' if (terminal and op_alt) else 'LOW'
     if q == 'QARCH' or FIR_REROUTE_RE.search(desc):
         return 'MED'
-    # AIP RESTRICTION 情报区飞行计划要求：需在放行/领航计划阶段核对执行
+    # AIP 航路/FPL 限制：先按出港地、目的地和流量方向判断适用性。
     if re.search(r'AIP\s+RESTRICTION', desc) and re.search(r'FLT\s+PLANNING|FLIGHT\s+PLAN|\bFPL\b', desc):
-        return 'MED'
+        return 'MED' if aip_fir_route_relevance(desc, dep, arr) else 'LOW'
     return 'LOW'
 
-def classify_fir_notams(notams, fw_start=None, fw_end=None):
+def classify_fir_notams(notams, fw_start=None, fw_end=None, dep='', arr=''):
     """区域通告专用分类：不沿用机场级分级（导航台失效等在本场才重要）。"""
     res = {'active': [], 'high': [], 'med': [], 'gnd_check': [], 'check_time': [],
            'low': [], 'folded': []}
@@ -1015,7 +1092,7 @@ def classify_fir_notams(notams, fw_start=None, fw_end=None):
         time_irr = bool(fw_start is not None and fw_end is not None
                         and not notam_overlaps_flight(nn, fw_start, fw_end))
         nn['timeIrrelevant'] = time_irr
-        lvl = fir_notam_level(nn)
+        lvl = fir_notam_level(nn, dep, arr)
         nn['cat'] = lvl
         res['active'].append(nn)
         if time_irr:
@@ -1057,13 +1134,20 @@ def parse_jep_notams(text):
     divider_re = re.compile(r'^(?:-{5,}|\*{4}).*')
     # 公司 PIB 的页眉/页脚行，不属于通告正文
     meta_re = re.compile(r'^(?:飞行前航行通告|航线[:：]|顺序[:：]|情报区[:：]|备降场[:：]|'
-                         r'其它机场[:：]|说明[:：]|PIB备注[:：]|SOCX?$)')
+                         r'其它机场[:：]|说明[:：]|PIB备注[:：]|备注[:：]|根据|具体事件|'
+                         r'CREW\s+CAN\s+USE|SOCX?$)')
     current = None
+    skip_note = False
 
     def flush():
         nonlocal current
         if current:
             codes, nid, start_s, end_s, desc_lines = current
+            # 公司 PIB 会追加性能/评估脚注，不能混进通告正文
+            desc_lines = [ln for ln in desc_lines if not re.match(
+                r'^\s*(?:性能终端|TAKEOFF\s+AND\s+LANDING\s+PERFORMANCE|'
+                r'NO\s+INFLUENCE\s+ON\s+TAKEOFF|NO\s+EFFECT\s+FOR\s+EOSID|'
+                r'以上障碍物|超过\s*RWY|经评估不影响)', ln, re.I)]
             desc = re.sub(r'\s+', ' ', ' '.join(desc_lines)).strip()
             desc = re.sub(r'^[（(]大约[）)]\s*', '', desc)
             # 公司 PIB 正文首部有时重复带编号（X0012/25 → "AX0012/25 AIP RESTRICTION ..."）
@@ -1078,13 +1162,13 @@ def parse_jep_notams(text):
             if start_s and start_s[:4] not in ('0000',):
                 eff = f'{start_s[:4]}-{start_s[4:6]}-{start_s[6:8]} {start_s[8:10]}:{start_s[10:12]} UTC'
             # 一条通告可对应多个机场/情报区（公司 PIB 常见 "WIIF WMFC X1501/26"）
-            sched = _schedule_from_desc(desc)
+            sched, sched_utc, sched_cn = _derive_schedule(desc)
             for icao in codes:
                 result.setdefault(icao, []).append({
                     'id': nid, 'q_code': '', 'priority': '5',
                     'effective': eff, 'expires': expires, 'desc': desc,
-                    'schedule': sched, 'schedule_utc': False,
-                    'schedule_cn': schedule_cn(sched, to_bjt=False) if sched else '',
+                    'schedule': sched, 'schedule_utc': sched_utc,
+                    'schedule_cn': sched_cn,
                     'expired': check_notam_expired(expires, nid),
                     'not_yet_effective': check_notam_future(eff, nid),
                     'manual': True, 'jep': True,
@@ -1097,11 +1181,15 @@ def parse_jep_notams(text):
         if m:
             flush()
             current = (m.group(1).split(), m.group(2), m.group(3), m.group(4), [])
+            skip_note = False
         elif divider_re.match(s) or meta_re.match(s):
             flush()
+            skip_note = True
             continue
         elif current is not None:
             current[4].append(line)
+        elif skip_note:
+            continue
         elif len(re.sub(r'\s', '', s)) > 4:
             unrecognized.append(truncate_text(s, 150))
     flush()
@@ -1139,9 +1227,11 @@ def _parse_icao_notams(text):
             c_eff = _fmt_dt(m_compact.group(3))
             c_exp = _fmt_dt(m_compact.group(4))
             c_desc = re.sub(r'\s+', ' ', m_compact.group(5)).strip()
+            c_sched, c_utc, c_cn = _derive_schedule(c_desc)
             result.setdefault(c_icao, []).append({
                 'id': notam_id, 'q_code': '', 'priority': '5',
                 'effective': c_eff, 'expires': c_exp, 'desc': c_desc,
+                'schedule': c_sched, 'schedule_utc': c_utc, 'schedule_cn': c_cn,
                 'expired': check_notam_expired(c_exp, notam_id),
                 'manual': True,
             })
@@ -1179,6 +1269,7 @@ def _parse_icao_notams(text):
         else:
             desc = re.sub(r'\s+', ' ', b).strip()
         m_q = re.search(r'Q\)\s*:?\s*[A-Z]{4}/([A-Z]{5})', b)
+        i_sched, i_utc, i_cn = _derive_schedule(b)
         result.setdefault(icao, []).append({
             'id': notam_id,
             'q_code': m_q.group(1) if m_q else '',
@@ -1186,6 +1277,7 @@ def _parse_icao_notams(text):
             'effective': effective,
             'expires': expires,
             'desc': desc,
+            'schedule': i_sched, 'schedule_utc': i_utc, 'schedule_cn': i_cn,
             'expired': check_notam_expired(expires, notam_id),
             'manual': True,
         })
@@ -1692,7 +1784,7 @@ def collect_fir_notams(dep_nd, arr_nd, dep, arr, dep_win, arr_win):
                 r_nm = float(mr.group(1)) / (1.852 if mr.group(2).upper() == 'KM' else 1.0)
                 n['covers'] = [ic for ic, v in ((dep, dd), (arr, da))
                                if v is not None and v <= r_nm]
-        nd = classify_fir_notams(active, win[0], win[1])
+        nd = classify_fir_notams(active, win[0], win[1], dep, arr)
         nd['fir'] = fir
         # 无人机/气球活动往往一次几十片 → 只留最近的 2 处，其余并入“未显示”计数
         uav_re = FIR_UAV_RE
@@ -1922,8 +2014,11 @@ def build_brief(params):
                     result[t_key] = (build_manual_taf(raw_t, *t_args) if raw_t
                                      else {'error': 'NO_TAF',
                                            'message': '手动模式：粘贴内容中没有该机场 TAF'})
-                elif ((not cur) or cur.get('error')) and raw_t:
-                    result[t_key] = build_manual_taf(raw_t, *t_args)
+                elif raw_t:
+                    # 粘贴优先：能解析就用粘贴的 TAF 覆盖在线结果
+                    built = build_manual_taf(raw_t, *t_args)
+                    if built.get('source') or not cur:
+                        result[t_key] = built
         else:
             m_icao = taf_icao_of(manual_taf_text)
             to_dep = (m_icao == dep and dep != arr)
@@ -1983,7 +2078,7 @@ def build_brief(params):
     if manual_firs:
         fds = []
         for code, lst in manual_firs.items():
-            nd = classify_fir_notams(lst, dep_win[0], arr_win[1])
+            nd = classify_fir_notams(lst, dep_win[0], arr_win[1], dep, arr)
             nd['fir'] = code
             nd['low'] = []
             shown = sum(len(nd.get(k) or []) for k in ('high', 'med', 'gnd_check', 'check_time'))

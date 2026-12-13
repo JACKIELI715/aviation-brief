@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-11-24">
+<meta name="app-build" content="2026-12-14-28">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -1039,6 +1039,32 @@ function scheduleFromDesc(desc) {
     .replace(/\s+AND$/i, '').replace(/[\s,]+$/, '')).filter(Boolean).join(' AND ');
 }
 
+// 从 AIP RESTRICTION/SUPPLEMENT 散文里提取周期性时段（UTC）：
+// 例 "BTN 1530-2200 UTC on every MON, THU, and SUN" / "BTN 0300-0400UTC ON EV MON" / "...daily"
+// 返回可被 parseNotamSchedule 解析的字符串（与服务端 _schedule_from_aip_prose 同逻辑）；解析不到返回 ''
+function scheduleFromDescProse(desc) {
+  const s = String(desc || '');
+  if (!/AIP\s+(?:RESTRICTION|SUPPLEMENT)/i.test(s)) return '';
+  const t = s.replace(/[\u2013\u2014\u2212]/g, '-');
+  const re = /(\d{4})\s*-\s*(\d{4})\s*UTC/gi;
+  const matches = [...t.matchAll(re)];
+  if (!matches.length) return '';
+  const DOW = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
+  const out = [];
+  matches.forEach((m, i) => {
+    const a = m[1], b = m[2];
+    const nxt = i + 1 < matches.length ? matches[i + 1].index : t.length;
+    const ctx = t.slice(m.index + m[0].length, nxt);
+    const dayM = ctx.match(/\b(MON|TUE|WED|THU|FRI|SAT|SUN)\b/gi) || [];
+    let days = new Set(dayM.map(x => DOW.indexOf(x.toUpperCase())));
+    if (/\b(DLY|DAILY)\b/i.test(ctx)) days = new Set([0, 1, 2, 3, 4, 5, 6]);
+    if (!days.size) return;
+    if (days.size === 7) out.push(`${a}-${b}`);
+    else out.push(`${a}-${b} ` + [...days].sort((x, y) => x - y).map(d => DOW[d]).join(' '));
+  });
+  return out.join(' AND ');
+}
+
 // D) 时间表（UTC）是否与 [startMs, endMs] 相交
 function scheduleOverlapsFlight(text, startMs, endMs) {
   const parts = parseNotamSchedule(text);
@@ -1821,13 +1847,55 @@ const FIR_CN = {
   WBFC: '亚庇', RPLL: '马尼拉',
 };
 
-// AIP RESTRICTION 类：情报区飞行计划/运行要求调整
+// AIP RESTRICTION 类：提炼适用流量、强制动作和备选航路，不再泛泛提示“按原文执行”
 function aipFirSummary(d) {
-  const f = d.match(/([A-Z]{4})\s*\/\s*([A-Z ]{3,40}?)\s+FIR/);
+  const s = String(d || '').toUpperCase().replace(/\s+/g, ' ').trim();
+  // FL220 及以下禁填：这是航路/高度条件，不应误读为整条航路关闭。
+  if (/\bY501\b/.test(s) && /FL\s*220\s+AND\s+(?:BLW|BELOW)/.test(s)) {
+    const seg = s.match(/KALIL\s*(?:TO|-)\s*(BIKDU|RIGTO)/);
+    return `Y501 ${seg ? `KALIL–${seg[1]}段` : '受限区段'}FL220及以下不得填报，备选A457/Y506；高于FL220不受此限`;
+  }
+  for (const rte of ['Y339', 'Y513']) {
+    if (new RegExp(`\\b${rte}\\b`).test(s) && /FL\s*220\s+AND\s+(?:BLW|BELOW)/.test(s)) {
+      return `${rte} FL220及以下不得填报，备选A457；高于FL220不受此限`;
+    }
+  }
+  if (/\bB470\b/.test(s) && /UNIDIRECTIONAL ROUTE/.test(s)) {
+    return 'B470仅用于新加坡→雅加达及以远南向飞行；WICC/WIHH/WIII/WAHH/WAHS可填FL300/320/340/360/380/400；'
+      + 'VEPGA–ANITO段高于FL370联系雅加达ACC；WIDD/WIDN出港按KIRDA–W26–PKP或ANITO接入';
+  }
+  const sgRte = s.match(/\b(M635|M774)\b/);
+  if (sgRte && /OVERFLYING SINGAPORE/.test(s)) {
+    const rte = sgRte[1];
+    const entry = rte === 'M635' ? 'JUNHA–T24' : 'HOSBA–G580–DODSO–T21';
+    let out = `${rte}新加坡飞越航班：FPL经JUNHA–IRTAD–A464–AVPIV–LEGOL–LAPOL–G579–VJB，`
+      + '赴吉隆坡/梳邦以北接Y342–AROSO–Y513，进吉隆坡/梳邦接A457；'
+      + `新加坡出港经${entry}接入`;
+    if (/DESTINATION WADD/.test(s)) out += '；WADD且≥FL290经RAMPY–KOLTA，接KOLTA 2N进港';
+    if (/UNSID TO INVUB/.test(s)) out += '；UNSID–INVUB段高于FL370联系雅加达ACC';
+    return out;
+  }
+  if (/\bG334\b/.test(s) && /KOTA KINABALU/.test(s)) {
+    return 'G334马来西亚半岛↔亚庇：往亚庇FL250/270、往半岛FL260/280；同高度后续机须10分钟纵向间隔（马赫数、无接近率）；'
+      + '非PBN且非RVSM、非WMKK起降经KIBOL–VPK；非PBN备选G580–HOSBA–VJB–A457（反向A464–POR–W534–VJB–HOSBA–G580）';
+  }
+  if (/\bR467\b/.test(s) && /SINGAPORE\/JOHOR BAHRU/.test(s)) {
+    return 'R467新加坡/柔佛巴鲁出港：FPL经A457或A464，再接R467、B466';
+  }
+  if (/\bP628\b/.test(s) && /WESTBOUND/.test(s) && /ATFM/.test(s)) {
+    const tm = s.match(/IGREX\s+BETWEEN\s+(\d{4})\s+AND\s+(\d{4})\s+UTC/);
+    const bjt = v => {
+      const t = (parseInt(v.slice(0, 2), 10) * 60 + parseInt(v.slice(2), 10) + 480) % 1440;
+      return `${String(Math.floor(t / 60)).padStart(2, '0')}${String(t % 60).padStart(2, '0')}`;
+    };
+    return `P628西行、不受ATFM且经吉隆坡FIR赴南亚/中东/欧洲：IGREX预计每日${tm ? `${bjt(tm[1])}–${bjt(tm[2])}` : '受限时段'} BJT须FL360及以上，否则改航`;
+  }
+  const f = s.match(/([A-Z]{4})\s*[\/-]\s*([A-Z ]{3,40}?)\s+FIR/);
   const code = f ? f[1] : '';
   const cn = FIR_CN[code] || '';
   const where = cn ? `${cn}（${code}）` : code;
-  return `${where ? where : ''}情报区飞行计划要求调整（AIP RESTRICTION，按原文执行）`;
+  const rm = s.match(/FIR\s+([A-Z]\d{1,3})\b/);
+  return `${where}${rm ? ` ${rm[1]}` : ''}航路飞行计划/运行限制，需核对适用航路、方向及高度条件`;
 }
 
 function dedupManual(entries) {
@@ -2053,6 +2121,10 @@ function notamSummaryText(n, fallback) {
         const fromDesc = scheduleFromDesc(n && n.desc);
         if (fromDesc) sched = scheduleCn(fromDesc, false);
       }
+      if (!sched) {
+        const prose = scheduleFromDescProse(n && n.desc);
+        if (prose) sched = scheduleCn(prose, true);
+      }
     } catch (e) { sched = ''; }
     if (sched && out) {
       const win = sched.match(/\d{4}-\d{4}/);
@@ -2062,8 +2134,14 @@ function notamSummaryText(n, fallback) {
   };
   if (rule && !/详见原文|低影响|无法归类/.test(rule)) {
     const generic = !ai || /详见原文|低影响通告|无法归类/.test(ai);
+    // 规则已结构化列出的要点，AI 摘要若丢失 → 用规则摘要，避免"只报一条跑道/把翼展限制写成原文"
+    const rwySet = s => [...new Set((String(s).toUpperCase().match(/RWY\s*\d{1,2}[LRC]?/g) || [])
+      .map(x => x.replace(/\s+/g, '')))];
+    const lostMultiRwy = rwySet(rule).length >= 2 && rwySet(ai).length < rwySet(rule).length;
+    const lostWingspan = /翼展\s*[≤<]/.test(rule) && !/翼展\s*[≤<]/.test(ai);
     // AI 摘要丢失了规则已识别的关键信息（如把障碍灯译成"临时障碍物"）→ 用规则摘要
-    const lostKey = (rule.includes('障碍灯') && !ai.includes('障碍灯'))
+    const lostKey = lostMultiRwy || lostWingspan
+                 || (rule.includes('障碍灯') && !ai.includes('障碍灯'))
                  || (rule.includes('灯') && !ai.includes('灯'))
                  || (rule.includes('无人机') && !ai.includes('无人机'))
                  || (/VDGS|TSAT/.test(rule) && !/VDGS|TSAT/.test(ai))
@@ -2562,7 +2640,8 @@ function summarizeAipSup(desc) {
       if (!rwys.includes(m[1])) rwys.push(m[1]);
     }
     if (/RUNWAY CLOSURE SCHEDULE/.test(d)) {
-      return `跑道计划性关闭（${rwys.length ? rwys.join('、') : '见原文'}，每周固定时段，详见原文）`;
+      // 周期性窗口由 withSchedule 追加（BJT），不再写死"每周固定时段，详见原文"
+      return `跑道计划性关闭：${rwys.length ? rwys.join('、') : '详见原文'}`;
     }
     if (/APCH\s+LGT/.test(d) && /CAT\s*1|CAT\s*I\b|DOWNGRADE/.test(d)) {
       return `进近灯光降级至 CAT I${rwys.length ? `（${rwys.join('、')}）` : ''}`;
@@ -3078,6 +3157,19 @@ function summarizeGnd(desc) {
   const twyLight = summarizeTwyLight(desc);
   if (twyLight) return twyLight;
   // ── 翼展/机型限制 ──
+  // 中文写法："B滑向东右转至T1 滑仅限翼展小于等于36米..."
+  const cnWs = desc.match(/翼展\s*(?:小于等于|不超过|不大于|≤)\s*(\d+)\s*(?:米|M)/i);
+  if (cnWs && /滑/.test(desc)) {
+    const twy = desc.match(/([A-Z0-9]{1,2})\s*滑/);
+    const dir = desc.match(/向(东|西|南|北)/);
+    const lr = /右转/.test(desc) ? '右转' : (/左转/.test(desc) ? '左转' : '');
+    const to = desc.match(/(?:右转|左转)(?:至|到)\s*([A-Z0-9]{1,3})/);
+    if (twy && to) {
+      const dirCn = dir ? `${dir[1]}行` : '';
+      return `${twy[1]} 滑${dirCn}仅（翼展≤${cnWs[1]}M）可${lr} ${to[1]}`;
+    }
+    return `仅（翼展≤${cnWs[1]}M）可使用${twy ? ' ' + twy[1] + ' 滑' : ''}`;
+  }
   if (/WING\s*SPAN|WINGSPAN/.test(d)) {
     // "TWY B EASTBOUND, TURN RIGHT TO TWY T1 ONLY AVBL FOR ... WINGSPAN NOT MORE THAN 36M"
     if (/TURN\s+(?:RIGHT|LEFT)\s+TO/.test(d)) {
@@ -3175,8 +3267,34 @@ function summarizeGnd(desc) {
   return first.length > 120 ? first.substring(0, 120) + '…' : first;
 }
 
+// ── 飞行校验计划：一条通告常同时覆盖多跑道 ILS/DME、助航灯光与 VOR/DME ──
+// 例："机场飞行校验计划: 11月28日至12月15日,校验RWY01R ILS/DME/助航灯光设备, RWY20R ... 南雄VOR/DME."
+function summarizeFlightCheck(desc) {
+  const s = String(desc || '');
+  if (!/飞行校验|校验计划|FLIGHT\s+(?:CHECK|CALIBRATION|INSPECTION)/i.test(s)) return '';
+  const d = s.toUpperCase();
+  const rwys = [...new Set([...d.matchAll(/RWY\s*(\d{1,2}[LRC]?)/g)].map(m => m[1]))];
+  const hasVor = /VOR\/DME|DVOR/.test(d);
+  // 仅单套设备且无校验计划特征时不接管（交给 summarizeNav 的常规规则）
+  if (rwys.length < 2 && !hasVor) return '';
+  const fac = [];
+  if (rwys.length) fac.push(`RWY${rwys.join('/')} ILS/DME`);
+  if (/助航灯光/.test(s)) fac.push('助航灯光');
+  const named = [...new Set(
+    [...s.matchAll(/([\u4e00-\u9fa5]{2,6})\s*VOR\/DME/g)].map(m => m[1])
+  )];
+  if (named.length) fac.push(named.map(v => v + 'VOR/DME').join('、'));
+  else if (!rwys.length) fac.push('导航台');
+  const dm = s.match(/(\d{1,2})月(\d{1,2})日\s*至\s*(?:次年)?(\d{1,2})月(\d{1,2})日/);
+  const when = dm ? `（${+dm[1]}/${+dm[2]}–${+dm[3]}/${+dm[4]}）` : '';
+  return `飞行校验${when}：${fac.join('、')}；校验期间不提供使用，恢复以航行通告为准`;
+}
+
 function summarizeNav(desc) {
   const d = desc.toUpperCase();
+  // ── 飞行校验计划优先（多跑道/多设施同时校验，避免只报单套设备）──
+  const fc = summarizeFlightCheck(desc);
+  if (fc) return fc;
   if (!/\bILS\b|\bLOC\b|\bDME\d*|\bNDB\b|\bVOR\b|\bLDA\b|VOR\/DME|DVOR\/DME|\bGP\b|GLIDE\s*(?:PATH|SLOPE)|下滑/.test(d)) return null;
   if (!/U\/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|ON TEST|DO NOT USE|WITHDRAWN|LIMITED TO USE|不工作|不提供使用|停用|限用|使用受限|测试|禁止使用/.test(d)) return null;
   let mRwy = d.match(/RWY\s*(\d{1,2}[RLC]?)/);
