@@ -8,12 +8,12 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-11-22">
+<meta name="app-build" content="2026-12-11-24">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
 <link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png">
-<title>Aviation Briefing — WX / TAF / NOTAM</title>
+<title>预准备智能体 — Aviation Briefing</title>
 <script>
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', function () {
@@ -41,6 +41,7 @@ if ('serviceWorker' in navigator) {
     padding: 14px 0 18px; border-bottom: 1px solid var(--rule); margin-bottom: 20px;
   }
   .header h1 { font-size: 19px; font-weight: 700; letter-spacing: 0.06em; }
+  .header h1 .h1-en { font-size: 12px; font-weight: 500; color: var(--muted); margin-left: 8px; letter-spacing: 0.05em; }
   .mode-badge {
     font-size: 10px; padding: 4px 10px; border-radius: 4px; letter-spacing: 0.04em;
     display: inline-flex; align-items: center; gap: 6px;
@@ -237,7 +238,7 @@ if ('serviceWorker' in navigator) {
 <body>
 <div class="container">
   <div class="header">
-    <h1>AVIATION BRIEFING</h1>
+    <h1><span class="h1-cn">预准备智能体</span><span class="h1-en">Aviation Briefing</span></h1>
     <div class="header-right">
       <span class="mode-badge mode-local" id="mode-badge"><span class="dot"></span><span id="mode-text">检测中…</span></span>
       <button class="gear-btn" id="gear-btn" onclick="toggleSettings()" title="数据来源设置">⚙</button>
@@ -2130,10 +2131,10 @@ function toBjtText(s) {
 }
 
 // 结论行归并：同一机场只保留一行 ZGGG：…，机场内按严重程度排序（天气→跑道/导航→地面→鸟情障碍）
-function organizeConclusion(items, icaos) {
+function organizeConclusion(items, icaos, wxSeed) {
   const rank = t => {
     const s = String(t).toUpperCase();
-    if (/起飞|落地|TAF|能见度|低云|降[水雨雪]|雷|雾|风|WX|VIS/.test(s)) return 0;
+    if (/起飞|落地|TAF|能见度|低云|降[水雨雪]|雷|雾|阵风|大风|侧风|顺风|逆风|风切变|风向|风速|风\d|WX|VIS/.test(s)) return 0;
     // 跑道关闭 > 盲降/进近程序 > 一般导航台 > 地面 > 鸟情障碍
     const rwyClosed = /(?:RWY|跑道)\s*\d{1,2}[LRC]?(?:\s*\/\s*\d{1,2}[LRC]?)?\s*(?:关闭|CLSD|CLOSED|不可用|U\/S)/.test(s)
       || /跑道[^；;]{0,6}(?:关闭|CLSD)/.test(s);
@@ -2144,11 +2145,11 @@ function organizeConclusion(items, icaos) {
     if (/鸟|障碍|塔吊|CRANE|OBST/.test(s)) return 5;
     return 6;
   };
-  const order = (icaos || []).filter(Boolean);
+  const order = [...new Set((icaos || []).filter(Boolean))];
   const buckets = new Map();
   const globals = [];
   for (const raw of items) {
-    const m = String(raw).match(/^([A-Z]{4})(?:\s*(?:起飞|落地|地面|区域))?\s*[：:]\s*([\s\S]+)$/);
+    const m = String(raw).match(/^([A-Z]{4})\s*(?:[\u4e00-\u9fa5A-Z]{1,6})?\s*[：:]\s*([\s\S]+)$/);
     if (!m) { globals.push(String(raw)); continue; }
     const icao = m[1];
     if (!buckets.has(icao)) buckets.set(icao, []);
@@ -2158,20 +2159,29 @@ function organizeConclusion(items, icaos) {
     }
   }
   const ids = [...new Set([...order.filter(c => buckets.has(c)), ...buckets.keys()])];
-  const out = [];
+  // 天气固定置顶：两个机场各一行（AI 提到就用 AI 的，没提就用规则生成的）
+  const wxLines = [];
+  const restBuckets = new Map();
   for (const icao of ids) {
-    const seen = new Set();
-    const parts = buckets.get(icao).filter(t => {
-      const k = t.replace(/\s+/g, '');
-      if (seen.has(k)) return false;
-      seen.add(k);
-      return true;
-    });
-    parts.sort((a, b) => rank(a) - rank(b));
+    const arr = buckets.get(icao) || [];
+    const wx = [], rest = [];
+    for (const t of arr) (rank(t) === 0 ? wx : rest).push(t);
+    restBuckets.set(icao, rest);
+    const uniqWx = [...new Set(wx)];
+    if (uniqWx.length) wxLines.push(`${icao} 天气：${uniqWx.join('；')}`);
+    else if (wxSeed && wxSeed[icao]) wxLines.push(wxSeed[icao]);
+  }
+  for (const icao of order) {
+    if (!buckets.has(icao) && wxSeed && wxSeed[icao]) wxLines.push(wxSeed[icao]);
+  }
+  const out = wxLines.slice();
+  globals.sort((a, b) => rank(a) - rank(b));
+  out.push(...globals);
+  for (const icao of ids) {
+    const parts = [...new Set(restBuckets.get(icao) || [])].sort((a, b) => rank(a) - rank(b));
     if (parts.length) out.push(`${icao}：${parts.join('；')}`);
   }
-  globals.sort((a, b) => rank(a) - rank(b));
-  return globals.concat(out);
+  return out;
 }
 
 function notamConclusionText(nd) {
@@ -2229,6 +2239,20 @@ function renderResult(data) {
   let html = '';
   let overallRisk = 'LOW';
   let conclusionItems = [];
+  // 起降场天气固定置顶（即使天气良好也要给出一行，不能被 AI 省略）
+  const wxBrief = (icao, role, w) => {
+    if (!w || w.error) return `${icao} ${role}天气：数据缺失，请人工核实`;
+    const bits = [];
+    if (w.vis != null) bits.push(`能见度${w.vis}m`);
+    if (w.wx_name) bits.push(w.wx_name);
+    if (w.wind_dir != null && w.wind_spd != null) {
+      bits.push(`风${w.wind_dir}°/${w.wind_spd}kt${w.wind_gst ? `阵风${w.wind_gst}kt` : ''}`);
+    }
+    return `${icao} ${role}天气：${bits.length ? bits.join('、') : '无显著天气'}`;
+  };
+  const wxSeed = {};
+  wxSeed[data.dep] = wxBrief(data.dep, '起飞', data.dep_wx);
+  if (data.arr !== data.dep) wxSeed[data.arr] = wxBrief(data.arr, '落地', data.arr_wx);
 
   const arrDateLabel = data.arr_date && data.arr_date !== data.date ? `(${data.arr_date})` : '';
   html += `<div class="flight-line"><span>✈</span> FLT | ${data.date} | ${data.dep} ${data.dep_time}BJT DEP → ${data.arr} ${data.arr_time}BJT ARR ${arrDateLabel}</div>`;
@@ -2374,7 +2398,9 @@ function renderResult(data) {
   let risk = riskLevel(overallRisk);
   let concCls = risk === 'HIGH' ? 'nogo' : (risk === 'MED' ? 'monitor' : 'go');
   let headerText = risk === 'HIGH' ? '存在高影响项，风险高' : (risk === 'MED' ? '存在需关注项' : '无显著风险');
-  let bodyItems = conclusionItems;
+  let bodyItems = organizeConclusion(
+    conclusionItems.filter(t => !/^(起飞场|到达场)\s/.test(t)),
+    [data.dep, data.arr], wxSeed);
   const aiConc = (data.ai && data.ai.conclusion) || null;
   if (aiConc && aiConc.risk) {
     risk = riskLevel(aiConc.risk);
@@ -2410,7 +2436,7 @@ function renderResult(data) {
       if (aiFactors.some(x => x.includes(fd.fir))) continue;
       aiFactors = aiFactors.concat([`${fd.fir} 区域：${t}`]);
     }
-    if (aiFactors.length || aiActions.length) bodyItems = organizeConclusion(aiFactors, [data.dep, data.arr]).concat(aiActions);
+    if (aiFactors.length || aiActions.length) bodyItems = organizeConclusion(aiFactors, [data.dep, data.arr], wxSeed).concat(aiActions);
   }
   html += `<div class="conclusion ${concCls}">
     <div class="conclusion-header ${concCls}">${tagHtml(risk)} 风险摘要 | ${escapeHtml(headerText)}</div>
@@ -3053,7 +3079,20 @@ function summarizeGnd(desc) {
   if (twyLight) return twyLight;
   // ── 翼展/机型限制 ──
   if (/WING\s*SPAN|WINGSPAN/.test(d)) {
-    const w = d.match(/(\d+)\s*M/);
+    // "TWY B EASTBOUND, TURN RIGHT TO TWY T1 ONLY AVBL FOR ... WINGSPAN NOT MORE THAN 36M"
+    if (/TURN\s+(?:RIGHT|LEFT)\s+TO/.test(d)) {
+      const twy = d.match(/TWY\s+(\w[\w-]*)\s+(?:EAST|WEST|NORTH|SOUTH)BOUND/)
+        || d.match(/ON\s+TWY\s+(\w[\w-]*)/);
+      const dir = d.match(/\b(EAST|WEST|NORTH|SOUTH)BOUND\b/);
+      const lr = /TURN\s+RIGHT/.test(d) ? '右转' : '左转';
+      const to = d.match(/TURN\s+(?:RIGHT|LEFT)\s+TO\s+TWY\s+(\w[\w-]*)/);
+      const ws = d.match(/(?:NOT\s+MORE\s+THAN|LESS\s+THAN|UP\s+TO|MAX(?:IMUM)?)?\s*(\d+)\s*M\b/);
+      if (twy && to && ws) {
+        const dirCn = { EAST: '东行', WEST: '西行', NORTH: '北行', SOUTH: '南行' }[(dir || [])[1]] || '';
+        return `${twy[1]} 滑${dirCn}仅（翼展≤${ws[1]}M）可${lr} ${to[1]}`;
+      }
+    }
+    const w = d.match(/(\d+)\s*M\b/);
     return w ? `翼展≤${w[1]}M 限制` : '翼展限制';
   }
   // ── 清单式通告（WIP/维护，多条目）：逐条提取，避免只抓到第一个滑行道名 ──
@@ -3128,7 +3167,7 @@ function summarizeGnd(desc) {
     const twy = d.match(/TWY\s+(\w[\w-]*)\s+EASTBOUND/);
     const to = d.match(/TURN RIGHT TO\s+TWY\s+(\w[\w-]*)/);
     const ws = d.match(/NOT MORE THAN\s*(\d+)\s*M/);
-    if (twy && to && ws) return `${twy[1]}东行仅限右转${to[1]}(翼展≤${ws[1]}M)`;
+    if (twy && to && ws) return `${twy[1]} 滑东行仅（翼展≤${ws[1]}M）可右转 ${to[1]}`;
     return '滑行道转弯翼展限制';
   }
   if (d.includes('TURN RESTRICTION')) return '滑行道转弯限制';
