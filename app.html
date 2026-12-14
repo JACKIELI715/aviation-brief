@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-14-37">
+<meta name="app-build" content="2026-12-15-41">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -276,6 +276,7 @@ if ('serviceWorker' in navigator) {
       <div class="cfg-row">
         <select class="cfg-input" id="llm_provider" onchange="onProviderChange()">
           <option value="modelscope">魔搭 · DeepSeek V4.1 Flash（默认）</option>
+          <option value="zhipu">智谱 BigModel · GLM-4.7-Flash（免费）</option>
           <option value="qwen">魔搭 · Qwen3.5（备选）</option>
           <option value="custom">自定义（OpenAI 兼容）</option>
         </select>
@@ -675,6 +676,8 @@ let SERVER_MODE = false;
 // ═══════════════════════ 数据来源设置 ═══════════════════════
 const LLM_PRESETS = {
   modelscope: { base: 'https://api-inference.modelscope.cn/v1', model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017' },
+  // 智谱 BigModel：OpenAI 兼容接口，Key 在 https://bigmodel.cn/usercenter/proj-mgmt/apikeys 创建
+  zhipu: { base: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4.7-flash' },
   qwen: { base: 'https://api-inference.modelscope.cn/v1', model: 'Qwen/Qwen3.5-27B' },
   custom: { base: '', model: '' },
 };
@@ -692,6 +695,8 @@ function getSettings() {
     model = localStorage.getItem('av_llm_model') || '';
     api_key = localStorage.getItem('av_llm_key') || '';
   } catch (e) {}
+  // 智谱已统一为免费模型 GLM-4.7-Flash，旧版 zhipu_flash 选项并入 zhipu
+  if (provider === 'zhipu_flash') { provider = 'zhipu'; model = ''; }
   // 旧版本遗留渠道（DeepSeek 官方 / 阿里百炼）已下线，回落到魔搭默认渠道
   if (!LLM_PRESETS[provider] || base.indexOf('dashscope') >= 0 || base.indexOf('api.deepseek.com') >= 0) {
     provider = 'modelscope';
@@ -700,10 +705,14 @@ function getSettings() {
   }
   const preset = LLM_PRESETS[provider] || LLM_PRESETS.custom;
   const base_url = base || preset.base;
+  // 智谱渠道固定使用免费模型，忽略旧设置里残留的付费模型名
+  const llm_model = (provider === 'zhipu' && base_url.indexOf('bigmodel') >= 0)
+    ? LLM_PRESETS.zhipu.model
+    : (model || preset.model);
   return {
     notam_mode, taf_mode, ai_mode, ai_scope,
     llm: {
-      provider, base_url, model: model || preset.model, api_key,
+      provider, base_url, model: llm_model, api_key,
       // 魔搭 Qwen3.5 为混合推理模型，关闭思考链可避免 40s+ 延迟与输出截断
       no_think: provider === 'modelscope' || base_url.indexOf('modelscope') >= 0,
     },
@@ -755,7 +764,7 @@ function updateAiHint() {
   }
   if (!s.llm.api_key) {
     el.className = 'llm-status';
-    el.textContent = '提示：API Key 留空时将使用服务器环境变量 LLM_API_KEY。';
+    el.textContent = '提示：API Key 留空时将使用服务器环境变量 LLM_API_KEY（智谱可设 ZHIPU_API_KEY）。';
   } else {
     el.className = 'llm-status';
     el.textContent = '';
@@ -1206,7 +1215,10 @@ function classifyNotam(notam, flightWindow) {
   // MED: 跑道关闭 (CN)
   if (desc.includes('跑道') && (desc.includes('关闭') || desc.includes('CLSD'))) return 'MED';
   // ── 灯光类：跑道灯光不可用 → MED；滑行道灯光关闭 → GND CHECK（非关闭类；障碍灯除外）──
-  if (/(?:\bLGT\b|\bLIGHTS?\b|LIGHTING|灯)/.test(desc)
+  // MED: PAPI/VASI 目视进近坡度指示器不可用（属进近灯光，未写跑道号也应 MED）
+  if (/\b(?:PAPI|APAPI|VASI)\b/.test(desc)
+      && /(?:U\/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|不工作|不可用|停用)/.test(desc)) return 'MED';
+  if (/(?:\bLGT\b|\bLIGHTS?\b|LIGHTING|\b(?:PAPI|APAPI|VASI)\b|灯)/.test(desc)
       && /(?:CLSD|CLOSED|U\/S|UNSERVICEAB(?:LE|ILITY)|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|不工作|关闭|停用|不可用)/.test(desc)
       && !/(?:OBST\s*LGT|障碍灯)/.test(desc)) {
     if (/\b(?:RWY|RUNWAY)|跑道/.test(desc)) return 'MED';
@@ -3031,6 +3043,8 @@ function summarizeProcUnavail(desc) {
 
 function summarizeMed(desc) {
   const d = desc.toUpperCase();
+  const rwyChgMed = summarizeRwyClosureChange(desc);
+  if (rwyChgMed) return rwyChgMed;
   const aipSup = summarizeAipSup(desc);
   if (aipSup) return aipSup;
   // ── 中文滑行道关闭（区段/方位/整条）──
@@ -3047,6 +3061,14 @@ function summarizeMed(desc) {
     const alt = d.match(/AT\s+([\d,]+)\s*M\s+(?:AND\s+)?BELOW/);
     const limit = alt ? alt[1].replace(/,/g, '') + 'M 及以下' : '';
     return `航展飞行表演临时飞行控制区，${limit}禁止进入（表演飞行除外）`;
+  }
+  // ── PAPI/VASI 目视进近坡度指示器不可用（助航/进近灯光设施，MED）──
+  const papi = d.match(/\b(?:RWY|RUNWAY)\s*([\dLRC/]+)\s+(PAPI|APAPI|VASI)\b[\s\S]{0,40}?(?:U\/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|不工作|不可用)/);
+  const papiAny = papi || d.match(/\b(PAPI|APAPI|VASI)\b[\s\S]{0,50}?(?:U\/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|不工作|不可用)/);
+  if (papiAny) {
+    const rw = papi ? 'RWY' + papi[1] + ' ' : '';
+    const kind = papi ? papi[2] : papiAny[1];
+    return `${rw}${kind} 不工作${/FLTCK|FLIGHT\s*CHECK|校验/.test(d) ? '（校验）' : ''}`;
   }
   // ── 跑道灯光/进近灯光不可用 ──
   if (/(?:\bLGT\b|\bLIGHTS?\b|LIGHTING|灯)/.test(d)
@@ -3620,8 +3642,26 @@ function summarizeObstacle(desc) {
   return s;
 }
 
+// ── 跑道计划性关闭取消 / 终端进近雷达维护 ──
+// 例："RWY 14L/32R CNL DAY CLOSURE AND OPERATE NORMAL"、"RWY 15/33 CNL CLOSURE AND OPERATE AS NML"
+function summarizeRwyClosureChange(desc) {
+  const d = String(desc || '').toUpperCase();
+  const rwys = [...new Set(Array.from(d.matchAll(/RWY\s*(\d{1,2}[LRC]?)\s*\/\s*(\d{1,2}[LRC]?)/g))
+    .map(m => `${m[1]}/${m[2]}`))];
+  if (/CNL\s+(?:DAY\s+)?CLOSURE|CANCEL(?:LED|S)?\s+(?:THE\s+)?(?:DAY\s+)?CLOSURE|CLOSURE\s+(?:IS\s+)?CNL/.test(d)) {
+    return `跑道计划性关闭取消${rwys.length ? '：' + rwys.join('、') : ''}，恢复常开`;
+  }
+  if (/TERMINAL\s+APCH\s+RADAR|\bTAR\b/.test(d) && /WITHDRAWN|MAINT|U\/S|OUT\s+OF\s+SERVICE/.test(d)) {
+    return '终端进近雷达（TAR）维护停用，进近管制能力受限';
+  }
+  return '';
+}
+
 function summarizeLow(desc) {
   const d = desc.toUpperCase();
+  // ── 跑道计划性关闭取消 / 终端进近雷达维护（避免"详见原文"）──
+  const rwyChg = summarizeRwyClosureChange(desc);
+  if (rwyChg) return rwyChg;
   // ── AIP RESTRICTION / SUPPLEMENT 类（含详细摘要，避免"详见原文"）──
   const aipLow = summarizeAipSup(desc);
   if (aipLow) return aipLow;

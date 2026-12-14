@@ -938,7 +938,11 @@ def classify_notam(notam, fw_start=None, fw_end=None):
         return 'MED'
     # ── 灯光类通告：跑道灯光/助航设施不可用 → MED；滑行道灯光关闭 → GND CHECK（非关闭类）──
     # 注意：障碍灯（OBST LGT）不在此处理，仍归 LOW
-    if re.search(r'\bLGT\b|\bLIGHTS?\b|LIGHTING|灯', desc) and \
+    # MED: PAPI/VASI 目视进近坡度指示器不可用（属进近灯光，无需写跑道号也应 MED）
+    if re.search(r'\b(?:PAPI|APAPI|VASI)\b', desc) and re.search(
+            r'U/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|不工作|不可用|停用', desc):
+        return 'MED'
+    if re.search(r'\bLGT\b|\bLIGHTS?\b|LIGHTING|\b(?:PAPI|APAPI|VASI)\b|灯', desc) and \
        re.search(r'CLSD|CLOSED|U/S|UNSERVICEAB(?:LE|ILITY)|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|不工作|关闭|停用|不可用', desc) and \
        not re.search(r'OBST\s*LGT|障碍灯', desc):
         if re.search(r'\b(?:RWY|RUNWAY)|跑道', desc):
@@ -2191,9 +2195,21 @@ def _load_key_file():
         pass
     return ''
 
-LLM_ENV_BASE = os.environ.get('LLM_BASE_URL', 'https://api-inference.modelscope.cn/v1')
-LLM_ENV_MODEL = os.environ.get('LLM_MODEL', 'deepseek-ai/DeepSeek-V4.1-Flash-1017')
-LLM_ENV_KEY = os.environ.get('LLM_API_KEY', '') or _load_key_file()
+# ── 大模型接入 ──
+# 默认渠道：魔搭（OpenAI 兼容）；设置 ZHIPU_API_KEY 后自动切到智谱 BigModel
+# 智谱：Base URL https://open.bigmodel.cn/api/paas/v4 ，模型如 glm-5.4 / glm-5.3-flash
+LLM_ENV_BASE = os.environ.get('LLM_BASE_URL', '')
+LLM_ENV_MODEL = os.environ.get('LLM_MODEL', '')
+LLM_ENV_KEY = (os.environ.get('LLM_API_KEY', '')
+               or os.environ.get('ZHIPU_API_KEY', '')
+               or _load_key_file())
+if not LLM_ENV_BASE:
+    if os.environ.get('ZHIPU_API_KEY') and not os.environ.get('LLM_API_KEY'):
+        LLM_ENV_BASE = 'https://open.bigmodel.cn/api/paas/v4'
+        LLM_ENV_MODEL = LLM_ENV_MODEL or 'glm-4.7-flash'
+    else:
+        LLM_ENV_BASE = 'https://api-inference.modelscope.cn/v1'
+        LLM_ENV_MODEL = LLM_ENV_MODEL or 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
 # 魔搭 Qwen3.5 等混合推理模型默认先输出思维链，耗时且易截断输出；置 1 可关闭
 LLM_ENV_NO_THINK = os.environ.get('LLM_NO_THINK', '').lower() in ('1', 'true', 'yes', 'on')
 AGENT_NOTAM_LIMIT = 70        # 每机场送入模型的最大通告条数
@@ -2212,7 +2228,7 @@ AGENT_SYSTEM_PROMPT = """你是航空运行方向的 WX / TAF / NOTAM 判读智�
 
 【NOTAM 分级规则】
 - HIGH：跑道关闭/缩短且机场无其他可用跑道（若仍有平行跑道可用则按 MED）、明确写明影响 RWY 的起飞性能或程序受限、禁区/限制区覆盖起降场且限制运行高度。
-- MED：跑道相关限制、滑行道/联络道关闭（整条或区段/部分关闭，只要关闭即 MED）、导航设备不可用（含 ILS/LOC/GP 下滑台/DME/VOR 等。现实机场普遍有 RNP 或 VOR 进近，**任何单套 ILS/导航设备失效最高只判 MED，不得判 HIGH**，即使写"仅 ILS"也不是 HIGH）、跑道灯光或进近灯光不可用、鸟类活动、明确写明影响性能的障碍物。
+- MED：跑道相关限制、滑行道/联络道关闭（整条或区段/部分关闭，只要关闭即 MED）、导航设备不可用（含 ILS/LOC/GP 下滑台/DME/VOR 等。现实机场普遍有 RNP 或 VOR 进近，**任何单套 ILS/导航设备失效最高只判 MED，不得判 HIGH**，即使写"仅 ILS"也不是 HIGH）、跑道灯光或进近灯光（含 PAPI/VASI 目视坡度指示器）不可用、鸟类活动、明确写明影响性能的障碍物。
 - GND CHECK：滑行道/联络道「非关闭类」限制：翼展/机型限制（不论阈值大小，含仅超大型机受限的情形）、转弯方向受限（TURN LEFT/RIGHT TO、不得左转/右转、仅限翼展）、滑行道中线灯/边灯/停止排灯关闭或失效（灯光不等于滑行道关闭）等；不包含任何关闭（关闭一律 MED）。表述要精炼且说明问题，例如「E↔J1 部分转弯方向受限」；你不知道实际滑行路线，不要臆断具体路线。
 - CHECK TIME：仅在特定时间窗口生效、且与本次航班时段相关的限制（如夜间关闭、按时段限用），提示机组核对时间。
 - LOW：机位/登机口关闭、未明写性能影响的障碍物/塔吊/施工/鸟情通报/设备测试等。
@@ -2231,7 +2247,7 @@ AGENT_SYSTEM_PROMPT = """你是航空运行方向的 WX / TAF / NOTAM 判读智�
   · 整条滑行道/联络道关闭：「S1 关闭」「K 关闭」。
   · 交叉口关闭：INT A1 CLSD →「A1 交叉口关闭」；多个写「A1/A2 交叉口关闭」。
   · 机位（PARKING STAND / PRKG STAND / ACFT STAND / AIRCRAFT STAND）统一写成「停机位」：停机位 GT1/GT2 关闭；区间写「停机位 F32-F34」。
-  · 导航设施必须写识别码（VKL、LMN、POU、CEN 等），ILS/LOC 写跑道号，例：「LMN VOR/DME 不工作」「RWY32L ILS 下滑台不工作」。ILS GP PART RWY 32L OUT OF SERVICE →「RWY32L ILS 下滑台不工作」，GP=下滑台、PART=部分，跑道号不得省略。
+  · 导航设施必须写识别码（VKL、LMN、POU、CEN 等），ILS/LOC 写跑道号，例：「LMN VOR/DME 不工作」「RWY32L ILS 下滑台不工作」。ILS GP PART RWY 32L OUT OF SERVICE →「RWY32L ILS 下滑台不工作」，GP=下滑台、PART=部分，跑道号不得省略。PAPI/VASI U/S →「RWYxx PAPI 不工作」（PAPI=目视进近坡度指示器，属进近灯光，MED）。
   · TRIGGER NOTAM / AIP 修订：必须译出「改了什么」，不得只写「触发通告」。例：CHANGES TO WMKP AD 2.10, AD 2.12, AD 2.15 AND ADC/APDC/GMC →「AIP 修订 04/26 生效：WMKP 机场资料 2.10/2.12/2.15、机场图/停机位图/地面活动图更新」。
   · 无人机：UNMANNED ACFT / UAS / UAV / DRONE →「无人机活动」；BEYOND VISUAL LINE OF SIGHT / BVLOS →「无人机活动（超视距）」。不要写坐标。
   · 障碍灯失效：OBST LGT U/S →「障碍灯不工作（建筑/烟囱/输电塔）」，不得写成「临时障碍物」。
