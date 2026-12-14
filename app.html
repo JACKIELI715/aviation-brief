@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-14-31">
+<meta name="app-build" content="2026-12-14-35">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -1665,6 +1665,17 @@ function parseTafCore(raw, icao, arrTime, date, isOvernight, source) {
         }
       }
     }
+    // 风风险：阵风>12.5m/s（>25kt）HIGH；阵风≥7m/s（≈15kt）或持续风≥10m/s MED
+    let gmax = 0, smax = 0;
+    for (const g of [result.base, ...result.target_groups]) {
+      const wm = String(g || '').toUpperCase().match(/\b(\d{3}|VRB)(\d{2,3})(?:G(\d{2,3}))?(KT|MPS)\b/);
+      if (!wm) continue;
+      const f = wm[4] === 'KT' ? 0.514444 : 1;
+      smax = Math.max(smax, Math.round(+wm[2] * f));
+      if (wm[3]) gmax = Math.max(gmax, Math.round(+wm[3] * f));
+    }
+    if (gmax > 12.5) result.risk = 'HIGH';
+    else if (result.risk === 'LOW' && (gmax >= 7 || smax >= 10)) result.risk = 'MED';
   }
   return result;
 }
@@ -2293,7 +2304,7 @@ function toBjtText(s) {
 function organizeConclusion(items, icaos, wxSeed) {
   const rank = t => {
     const s = String(t).toUpperCase();
-    if (/起飞|落地|TAF|能见度|低云|降[水雨雪]|雷|雾|阵风|大风|侧风|顺风|逆风|风切变|风向|风速|风\d|WX|VIS/.test(s)) return 0;
+    if (/天气|TAF|METAR|能见度|低云|降[水雨雪]|雷|雾|阵风|大风|侧风|顺风|逆风|风切变|风向|风速|风\d|WX|VIS/.test(s)) return 0;
     // 跑道关闭 > 盲降/进近程序 > 一般导航台 > 地面 > 鸟情障碍
     const rwyClosed = /(?:RWY|跑道)\s*\d{1,2}[LRC]?(?:\s*\/\s*\d{1,2}[LRC]?)?\s*(?:关闭|CLSD|CLOSED|不可用|U\/S)/.test(s)
       || /跑道[^；;]{0,6}(?:关闭|CLSD)/.test(s);
@@ -2327,8 +2338,9 @@ function organizeConclusion(items, icaos, wxSeed) {
     for (const t of arr) (rank(t) === 0 ? wx : rest).push(t);
     restBuckets.set(icao, rest);
     const uniqWx = [...new Set(wx)];
-    if (uniqWx.length) wxLines.push(`${icao} 天气：${uniqWx.join('；')}`);
-    else if (wxSeed && wxSeed[icao]) wxLines.push(wxSeed[icao]);
+    // 天气固定用规则生成的 TAF/WX 摘要，避免 AI 把通告（如"覆盖起飞时刻"）混进天气行
+    if (wxSeed && wxSeed[icao]) wxLines.push(wxSeed[icao]);
+    else if (uniqWx.length) wxLines.push(`${icao} 天气：${uniqWx.join('；')}`);
   }
   for (const icao of order) {
     if (!buckets.has(icao) && wxSeed && wxSeed[icao]) wxLines.push(wxSeed[icao]);
@@ -2398,20 +2410,97 @@ function renderResult(data) {
   let html = '';
   let overallRisk = 'LOW';
   let conclusionItems = [];
-  // 起降场天气固定置顶（即使天气良好也要给出一行，不能被 AI 省略）
-  const wxBrief = (icao, role, w) => {
-    if (!w || w.error) return `${icao} ${role}天气：数据缺失，请人工核实`;
+  // ── 机场天气摘要：优先对应时段的 TAF；TAF 不覆盖时退回 WX（Open-Meteo）──
+  const TAF_WX_CN = {
+    '+TSRA': '强雷雨', 'TSRA': '雷雨', '-TSRA': '弱雷雨', 'TS': '雷暴',
+    '+SHRA': '强阵雨', 'SHRA': '阵雨', '-SHRA': '弱阵雨',
+    '+RA': '大雨', 'RA': '中雨', '-RA': '小雨',
+    '+SN': '大雪', 'SN': '中雪', '-SN': '小雪',
+    'FG': '雾', 'BR': '轻雾', 'HZ': '霾', 'FU': '烟', 'DU': '浮尘', 'SA': '沙', 'NSW': '无显著天气'
+  };
+  const TAF_WX_KEYS = Object.keys(TAF_WX_CN).sort((a, b) => b.length - a.length);
+  // 解码 TAF 组：风/阵风、能见度、天气现象、云底（阵风统一换算 m/s）
+  const decodeTafGroup = g => {
+    const s = String(g || '').toUpperCase();
     const bits = [];
-    if (w.vis != null) bits.push(`能见度${w.vis}m`);
-    if (w.wx_name) bits.push(w.wx_name);
-    if (w.wind_dir != null && w.wind_spd != null) {
-      bits.push(`风${w.wind_dir}°/${w.wind_spd}kt${w.wind_gst ? `阵风${w.wind_gst}kt` : ''}`);
+    let gustMs = 0;
+    const wm = s.match(/\b(\d{3}|VRB)(\d{2,3})(?:G(\d{2,3}))?(KT|MPS)\b/);
+    if (wm) {
+      const toMs = v => wm[4] === 'KT' ? v * 0.514444 : v;
+      const spd = Math.round(toMs(+wm[2]));
+      const dir = wm[1] === 'VRB' ? 'VRB' : (+wm[1]) + '°';
+      if (wm[3]) {
+        gustMs = Math.round(toMs(+wm[3]));
+        bits.push(`风${dir} ${spd}m/s 阵风${gustMs}m/s`);
+      } else bits.push(`风${dir} ${spd}m/s`);
     }
-    return `${icao} ${role}天气：${bits.length ? bits.join('、') : '无显著天气'}`;
+    if (/\bCAVOK\b/.test(s)) bits.push('CAVOK');
+    else {
+      const vm = s.match(/(?:^|\s)(\d{4})(?=\s|$)/);
+      if (vm) bits.push(vm[1] === '9999' ? '能见度≥10km' : `能见度${vm[1]}m`);
+    }
+    const hit = TAF_WX_KEYS.find(c => new RegExp(`(?:^|\\s)${c.replace('+', '\\+')}(?=\\s|$)`).test(s));
+    if (hit) bits.push(TAF_WX_CN[hit]);
+    const cm = s.match(/\b(?:FEW|SCT|BKN|OVC)(\d{3})(?:CB|TCU)?\b/);
+    if (cm) bits.push(`云底${(+cm[1]) * 100}ft${/CB/.test(s) ? ' 积雨云' : ''}`);
+    return { text: bits.join('、'), gustMs };
+  };
+  // TAF 组有效期 DDHH/DDHH → BJT（+8h，跨日标注日期）
+  const tafPeriodBjt = g => {
+    const m = String(g || '').match(/\b(\d{2})(\d{2})(?:\d{2})?\/(\d{2})(\d{2})(?:\d{2})?\b/);
+    if (!m) return '';
+    const conv = (d, h) => {
+      let t = (+h) * 60 + 480;
+      const day = (+d) + Math.floor(t / 1440);
+      t %= 1440;
+      const p = n => String(n).padStart(2, '0');
+      return `${p(day)}日${p(Math.floor(t / 60))}${p(t % 60)}`;
+    };
+    return `${conv(m[1], m[2])}-${conv(m[3], m[4])} BJT`;
+  };
+  const tafGroupText = g => {
+    const typ = (String(g).match(/^(?:PROB\d{2}\s+)?(?:TEMPO|BECMG|FM)/) || [''])[0].trim();
+    const per = tafPeriodBjt(g);
+    const d = decodeTafGroup(g);
+    return `${typ}${per ? ' ' + per : ''}：${d.text || '无显著变化'}`;
+  };
+  const wxBrief = (icao, role, w, t) => {
+    // 1) TAF 覆盖本次起降时刻：base + 覆盖时刻组（无则给影响窗口组）
+    if (t && !t.error && t.covers) {
+      const base = decodeTafGroup(t.base || '');
+      const tg = t.target_groups || [], ig = t.impact_groups || [];
+      let s = `${icao} ${role}天气（TAF ${t.valid || ''}）：${base.text || '无显著天气'}`;
+      if (tg.length) s += `；覆盖${role}时刻：${tg.map(tafGroupText).join('；')}`;
+      else if (ig.length) s += `；影响窗口：${ig.map(tafGroupText).join('；')}`;
+      const gust = Math.max(base.gustMs, ...tg.map(g => decodeTafGroup(g).gustMs), 0);
+      if (gust > 0) s += `；⚠阵风${gust}m/s`;
+      return s;
+    }
+    // 2) 无 TAF 覆盖 → 用 WX（兼容到达场合并对象 vis_1/vis_2）
+    if (!w || w.error) return `${icao} ${role}天气：数据缺失，请人工核实`;
+    const visList = [w.vis, w.vis_1, w.vis_2].filter(v => typeof v === 'number');
+    const vis = visList.length ? Math.min(...visList) : null;
+    const wxName = w.wx_name || w.wx_name_1 || w.wx_name_2 || '';
+    const dir = w.wind_dir != null ? w.wind_dir : w.wind_dir_1;
+    const spd = w.wind_spd != null ? w.wind_spd : w.wind_spd_1;
+    const gstList = [w.wind_gst, w.wind_gst_1, w.wind_gst_2].filter(v => typeof v === 'number');
+    const gst = gstList.length ? Math.max(...gstList) : null;
+    const bits = [];
+    if (vis != null) bits.push(`能见度${vis}m`);
+    if (wxName) bits.push(wxName);
+    if (dir != null && spd != null) bits.push(`风${dir}°/${Math.round(spd)}m/s${gst ? `阵风${Math.round(gst)}m/s` : ''}`);
+    if (gst != null && gst > 0) bits.push('⚠阵风');
+    return `${icao} ${role}天气（WX）：${bits.length ? bits.join('、') : '无显著天气'}`;
   };
   const wxSeed = {};
-  wxSeed[data.dep] = wxBrief(data.dep, '起飞', data.dep_wx);
-  if (data.arr !== data.dep) wxSeed[data.arr] = wxBrief(data.arr, '落地', data.arr_wx);
+  wxSeed[data.dep] = wxBrief(data.dep, '起飞', data.dep_wx, data.dep_taf);
+  if (data.arr !== data.dep) wxSeed[data.arr] = wxBrief(data.arr, '落地', data.arr_wx, data.taf);
+  // WX 阵风/能见度风险（TAF 不覆盖时仍要体现在总风险里）
+  for (const w of [data.dep_wx, data.arr_wx]) {
+    if (!w || w.error) continue;
+    if (w.risk === 'HIGH') overallRisk = 'HIGH';
+    else if (w.risk === 'MED' && overallRisk === 'LOW') overallRisk = 'MED';
+  }
 
   // 本次航班时间窗（BJT → UTC ms），供关闭时段比对
   const bjtMs = (ds, hm) => {
@@ -2514,7 +2603,7 @@ function renderResult(data) {
         for (const g of hiGroups) wxParts.push(`<span class="bold">${escapeHtml(g)}</span>`);
       }
       html += `<div class="section-line ${tCls}">${tagHtml(t.risk || 'LOW')}${icao} TAF WX | ${wxParts.join(' / ')}</div>`;
-      if (t.risk === 'HIGH') { overallRisk = 'HIGH'; conclusionItems.push(`TAF ${icao} ${roleLabel}时段落入TEMPO/PROB窗口`); }
+      if (t.risk === 'HIGH') { overallRisk = 'HIGH'; conclusionItems.push(t.gust_ms > 12.5 ? `TAF ${icao} ${roleLabel}时段阵风${t.gust_ms}m/s（>12.5m/s）` : `TAF ${icao} ${roleLabel}时段落入TEMPO/PROB窗口`); }
       else if (t.risk === 'MED') { if (overallRisk === 'LOW') overallRisk = 'MED'; conclusionItems.push(`TAF ${icao} ${roleLabel}时段天气需关注`); }
     } else {
       conclusionItems.push(`TAF ${icao} 不覆盖${roleLabel}时段 ${timeLabel}BJT`);

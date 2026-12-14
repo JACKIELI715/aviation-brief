@@ -347,18 +347,54 @@ def bjt_datetime_to_utc_date(date_str, bjt_time_str, is_arrival_next_day=False):
     except:
         return None, None, None
 
-def risk_wx(pop, vis, ws_code):
-    """Determine WX risk level."""
+_WX_ORDER = {'LOW': 0, 'MED': 1, 'HIGH': 2}
+
+def _wind_risk(gust_ms=None, spd_ms=None):
+    """风风险：阵风>12.5m/s（>25kt）HIGH；阵风≥7m/s（约≥15kt）或持续风≥10m/s MED。"""
+    try:
+        if gust_ms is not None and gust_ms > 12.5:
+            return 'HIGH'
+        if (gust_ms is not None and gust_ms >= 7) or (spd_ms is not None and spd_ms >= 10):
+            return 'MED'
+    except Exception:
+        pass
+    return 'LOW'
+
+def risk_wx(pop, vis, ws_code, gust_ms=None, spd_ms=None):
+    """Determine WX risk level（能见度/天气现象 + 阵风）。"""
     is_ts = ws_code in (95, 96)
+    lvl = 'LOW'
     # HIGH: TS, or vis below CAT I minima (550m), or heavy rain with low vis
     if is_ts or (vis is not None and vis < 800):
-        return 'HIGH'
-    if (pop is not None and pop > 70 and vis is not None and vis < 3000):
-        return 'HIGH'
+        lvl = 'HIGH'
+    elif (pop is not None and pop > 70 and vis is not None and vis < 3000):
+        lvl = 'HIGH'
     # MED: moderate rain probability, or vis 800-5000m
-    if (pop is not None and 30 <= pop <= 70) or (vis is not None and 800 <= vis <= 5000):
-        return 'MED'
-    return 'LOW'
+    elif (pop is not None and 30 <= pop <= 70) or (vis is not None and 800 <= vis <= 5000):
+        lvl = 'MED'
+    wr = _wind_risk(gust_ms, spd_ms)
+    return wr if _WX_ORDER[wr] > _WX_ORDER[lvl] else lvl
+
+def _taf_wind_extreme(texts):
+    """从 TAF 组文本取最大持续风/阵风（统一换算 m/s）。"""
+    worst_s = worst_g = 0.0
+    for t in texts:
+        for m in re.finditer(r'\b(\d{3}|VRB)(\d{2,3})(?:G(\d{2,3}))?(KT|MPS)\b', (t or '').upper()):
+            f = 0.514444 if m.group(4) == 'KT' else 1.0
+            worst_s = max(worst_s, int(m.group(2)) * f)
+            if m.group(3):
+                worst_g = max(worst_g, int(m.group(3)) * f)
+    return worst_s, worst_g
+
+def _apply_taf_wind(result):
+    """把 TAF 风（含阵风）并入风险等级，供天气摘要与 MED 判定使用。"""
+    spd, gst = _taf_wind_extreme([result.get('base', '')] + list(result.get('target_groups') or []))
+    result['wind_spd_ms'] = round(spd, 1)
+    result['gust_ms'] = round(gst, 1)
+    wr = _wind_risk(gst if gst else None, spd if spd else None)
+    if _WX_ORDER[wr] > _WX_ORDER.get(result.get('risk', 'LOW'), 0):
+        result['risk'] = wr
+
 
 _WX_MISSING_WORDS = ('缺失', '未获取', '无法获取', '获取失败', '无数据', '没有数据', '数据为空', '数据块为空', '为空', '无实况', '没有实况', '未获取实时')
 def resolve_coords(icao):
@@ -582,6 +618,8 @@ def get_taf(icao, date_str, target_utc_h, target_utc_m):
             elif any(kw in g_upper for kw in ['SHRA', '+SHRA', 'RA', 'FG', 'BR']):
                 if result['risk'] != 'HIGH':
                     result['risk'] = 'MED'
+
+        _apply_taf_wind(result)
 
     return result
 
@@ -1372,6 +1410,7 @@ def build_manual_taf(raw_text, target_utc_h, target_utc_m, date_str):
             elif any(kw in g_upper for kw in ['SHRA', '+SHRA', 'RA', 'FG', 'BR']):
                 if result['risk'] != 'HIGH':
                     result['risk'] = 'MED'
+        _apply_taf_wind(result)
     return result
 
 def _build_opener():
@@ -1967,7 +2006,8 @@ def build_brief(params):
     # Process WX for departure
     dep_wx = result.pop('dep_wx', None)
     if dep_wx:
-        dep_wx['risk'] = risk_wx(dep_wx['pop'], dep_wx['vis'], dep_wx['wx_code'])
+        dep_wx['risk'] = risk_wx(dep_wx['pop'], dep_wx['vis'], dep_wx['wx_code'],
+                                 dep_wx.get('wind_gst'), dep_wx.get('wind_spd'))
         result['dep_wx'] = dep_wx
 
     # Process WX for arrival
@@ -1989,10 +2029,13 @@ def build_brief(params):
         worst_pop = max(arr_wx_1['pop'], arr_wx_2['pop'])
         worst_vis = min(arr_wx_1['vis'], arr_wx_2['vis'])
         worst_code = max(arr_wx_1['wx_code'], arr_wx_2['wx_code'])
-        arr_wx['risk'] = risk_wx(worst_pop, worst_vis, worst_code)
+        worst_gst = max(arr_wx_1['wind_gst'] or 0, arr_wx_2['wind_gst'] or 0)
+        worst_spd = max(arr_wx_1['wind_spd'] or 0, arr_wx_2['wind_spd'] or 0)
+        arr_wx['risk'] = risk_wx(worst_pop, worst_vis, worst_code, worst_gst or None, worst_spd or None)
         result['arr_wx'] = arr_wx
     elif arr_wx_1:
-        arr_wx_1['risk'] = risk_wx(arr_wx_1['pop'], arr_wx_1['vis'], arr_wx_1['wx_code'])
+        arr_wx_1['risk'] = risk_wx(arr_wx_1['pop'], arr_wx_1['vis'], arr_wx_1['wx_code'],
+                                   arr_wx_1.get('wind_gst'), arr_wx_1.get('wind_spd'))
         result['arr_wx'] = arr_wx_1
 
     # ── Manual paste overrides（公司 PIB / JEP Pro / ICAO 标准均可） ──
@@ -2360,8 +2403,8 @@ def _agent_prefetch(ctx, skip=None):
 def _agent_wx_line(label, w):
     if not w:
         return f'{label} 无数据'
-    gust = f" 阵风{w.get('wind_gst')}kt" if w.get('wind_gst') else ''
-    return (f"{label} {w.get('time', '')} 风{w.get('wind_dir')}°/{w.get('wind_spd')}kt{gust} "
+    gust = f" 阵风{w.get('wind_gst')}m/s" if w.get('wind_gst') else ''
+    return (f"{label} {w.get('time', '')} 风{w.get('wind_dir')}°/{w.get('wind_spd')}m/s{gust} "
             f"能见度{w.get('vis')}m {w.get('wx_name') or ''} "
             f"降水概率{w.get('pop')}% 降水{w.get('precip')}mm")
 
