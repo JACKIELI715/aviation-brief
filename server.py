@@ -1773,6 +1773,45 @@ def dist_to_route_nm(p, a, b):
     t = 0.0 if l2 == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
     return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 
+def bearing_deg(lat1, lon1, lat2, lon2):
+    """机场(lat1,lon1) → 目标(lat2,lon2) 的方位角（0-360°）。"""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+_CN_DIRS = ('北', '东北', '东', '东南', '南', '西南', '西', '西北')
+
+def compass_dir(b):
+    """方位角 → 八方位中文（北/东北/东/东南/南/西南/西/西北）。"""
+    return _CN_DIRS[int((float(b) + 22.5) // 45) % 8]
+
+def decorate_fir_geometry(active, dep, arr):
+    """为区域通告补充到最近起降场的距离/方位/所属机场，以及圆形范围是否圈住机场。"""
+    ca, cb = resolve_coords(dep), resolve_coords(arr)
+    for n in active:
+        if n.get('lat') is None:
+            continue
+        p = (n['lat'], n['lon'])
+        dd = dist_to_route_nm(p, ca, ca) if ca else None
+        da = dist_to_route_nm(p, cb, cb) if cb else None
+        vals = [v for v in (dd, da) if v is not None]
+        if not vals:
+            continue
+        ref = 'dep' if (dd is not None and (da is None or dd <= da)) else 'arr'
+        alat, alon, _name = (ca if ref == 'dep' else cb)
+        n['term_nm'] = round(min(vals), 1)
+        n['term_ref'] = ref
+        b = bearing_deg(alat, alon, n['lat'], n['lon'])
+        n['term_brg'] = round(b)
+        n['term_dir'] = compass_dir(b)
+        mr = re.search(r'RADIUS\s+OF\s+([\d.]+)\s*(KM|NM)', n.get('desc') or '', re.I)
+        if mr:
+            r_nm = float(mr.group(1)) / (1.852 if mr.group(2).upper() == 'KM' else 1.0)
+            n['covers'] = [ic for ic, v in ((dep, dd), (arr, da))
+                           if v is not None and v <= r_nm]
+
 # 区域通告离起降航段的最大相关距离（海里）：只保留可能影响本航段的项
 FIR_ROUTE_NM = 200
 # 无人机/气球活动区：离起降场多近才按 MED 提示（超出按低影响不列）
@@ -1810,20 +1849,8 @@ def collect_fir_notams(dep_nd, arr_nd, dep, arr, dep_win, arr_win):
                       or dist_to_route_nm((n['lat'], n['lon']), route[0], route[1]) <= FIR_ROUTE_NM]
         if not active:
             continue
-        # 预先算好几何关系：到起降场的最近距离、圆形范围是否圈住起降场
-        for n in active:
-            if n.get('lat') is None:
-                continue
-            p = (n['lat'], n['lon'])
-            dd = dist_to_route_nm(p, ca, ca) if ca else None
-            da = dist_to_route_nm(p, cb, cb) if cb else None
-            vals = [v for v in (dd, da) if v is not None]
-            n['term_nm'] = min(vals) if vals else None
-            mr = re.search(r'RADIUS\s+OF\s+([\d.]+)\s*(KM|NM)', n.get('desc') or '', re.I)
-            if mr:
-                r_nm = float(mr.group(1)) / (1.852 if mr.group(2).upper() == 'KM' else 1.0)
-                n['covers'] = [ic for ic, v in ((dep, dd), (arr, da))
-                               if v is not None and v <= r_nm]
+        # 预先算好几何关系：到起降场的最近距离/方位、圆形范围是否圈住起降场
+        decorate_fir_geometry(active, dep, arr)
         nd = classify_fir_notams(active, win[0], win[1], dep, arr)
         nd['fir'] = fir
         # 无人机/气球活动往往一次几十片 → 只留最近的 2 处，其余并入“未显示”计数
@@ -2122,6 +2149,7 @@ def build_brief(params):
     if manual_firs:
         fds = []
         for code, lst in manual_firs.items():
+            decorate_fir_geometry(lst, dep, arr)
             nd = classify_fir_notams(lst, dep_win[0], arr_win[1], dep, arr)
             nd['fir'] = code
             nd['low'] = []

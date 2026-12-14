@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-14-35">
+<meta name="app-build" content="2026-12-14-36">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -2380,9 +2380,11 @@ function summarizeArea(n) {
   if (/RESTRICTED AREA/.test(d)) return `临时限制区${radius}${where} SFC-UNL，未获批禁止飞行`;
   if (/REPORTING ZONE/.test(d)) return `临时报告区${radius}${where}，进入前须向 ATC 报身份/应答机/位置及安保情况`;
   if (/UAV|UAS|UA ACT|DRONE|UNMANNED|BALLOON/.test(d)) {
-    // 距离取服务端算好的"到最近起降场距离"，让摘要能量化影响程度
+    // 距离/方位取服务端算好的"到最近起降场"结果，量化影响程度
     const tn = parseFloat(n && n.term_nm);
-    const dist = isFinite(tn) ? `，距起降场 ${tn.toFixed(1).replace(/\.0$/, '')}NM` : '';
+    const ref = (n && n.term_ref) === 'dep' ? '起飞' : '落地';
+    const dir = (n && n.term_dir) ? `${n.term_dir}侧 ` : '';
+    const dist = isFinite(tn) ? `，位于${ref}机场${dir}${tn.toFixed(1).replace(/\.0$/, '')}NM` : '';
     return `无人机活动空域${where}${dist}，注意避让`;
   }
   if (/AIP\s+RESTRICTION/.test(d)) {
