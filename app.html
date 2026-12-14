@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-14-36">
+<meta name="app-build" content="2026-12-14-37">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -2349,7 +2349,11 @@ function organizeConclusion(items, icaos, wxSeed) {
   globals.sort((a, b) => rank(a) - rank(b));
   out.push(...globals);
   for (const icao of ids) {
-    const parts = [...new Set(restBuckets.get(icao) || [])].sort((a, b) => rank(a) - rank(b));
+    const raw = [...new Set(restBuckets.get(icao) || [])];
+    const ground = raw.filter(isTwyClosureText);
+    const parts = raw.filter(x => !isTwyClosureText(x));
+    if (ground.length) parts.push(`滑行道/交叉口关闭：${ground.map(twyClosureLabel).join('、')}`);
+    parts.sort((a, b) => rank(a) - rank(b));
     if (parts.length) out.push(`${icao}：${parts.join('；')}`);
   }
   return out;
@@ -2359,11 +2363,35 @@ function notamConclusionText(nd) {
   const parts = [];
   const high = condenseNotams(nd.high, summarizeMed, 3);
   if (high.length) parts.push('⚠ ' + high.join('；'));
-  const med = condenseNotams(nd.med, summarizeMed, 3);
-  if (med.length) parts.push(med.join('；'));
+  // MED 中滑行道/交叉口/机位关闭不截断，合并成一条，避免多条关闭被 max 条数截掉
+  const medSums = [];
+  for (const n of (nd.med || [])) {
+    let s = '';
+    try { s = notamSummaryText(n, summarizeMed); } catch (e) { s = ''; }
+    s = s.split('|')[0].trim();
+    if (s && !medSums.includes(s)) medSums.push(s);
+  }
+  const ground = medSums.filter(isTwyClosureText);
+  const others = medSums.filter(x => !isTwyClosureText(x)).slice(0, 4);
+  if (others.length) parts.push(others.join('；'));
+  if (ground.length) parts.push(`滑行道/交叉口关闭：${ground.map(twyClosureLabel).join('、')}`);
   const gnd = condenseNotams(nd.gnd_check, summarizeGnd, 2);
   if (gnd.length) parts.push('地面：' + gnd.join('；'));
   return parts.join('；');
+}
+
+// 滑行道/交叉口/机位关闭（用于合并，不参与条数截断；跑道关闭不在此列）
+function isTwyClosureText(t) {
+  const s = String(t || '').trim();
+  if (/^滑行道\/交叉口关闭/.test(s)) return false;   // 已是合并行，避免重复包裹
+  if (/RWY|跑道/.test(s)) return false;
+  if (/(关闭|CLSD|CLOSED)/.test(s) && /(交叉口|滑行道|机位|停机位|TWY|TXL|APRON|STAND)/.test(s)) return true;
+  return /^[A-Z][A-Z0-9]{0,2}(?:\s*\([^)]*\))?\s*(?:交叉口)?\s*关闭(?:\s*[（(][^）)]*[）)])?$/.test(s);
+}
+function twyClosureLabel(t) {
+  const s = String(t || '').trim();
+  if (/^\d+\s*处/.test(s)) return s;
+  return s.replace(/\s*[（(][^）)]*[）)]$/, '').replace(/\s*(?:交叉口)?\s*关闭\s*$/, '').trim();
 }
 
 // ── 区域(FIR)通告：限制区/禁区/报告区/无人机 ──
@@ -2693,7 +2721,7 @@ function renderResult(data) {
         if (coveredBy(icao, sum)) continue;
         missing.push(sum);
       }
-      if (missing.length) aiFactors = aiFactors.concat([`${icao}：` + missing.slice(0, 4).join('；')]);
+      if (missing.length) aiFactors = aiFactors.concat([`${icao}：` + missing.slice(0, 8).join('；')]);
     }
     // 区域(FIR)通告：AI 未提到时补一条
     for (const fd of (data.fir_notams || [])) {
@@ -3277,6 +3305,12 @@ function twyIntSummary(desc) {
       return `${fmTil[1]} (${p1[p1.length - 1]}-${p2[0]}) 关闭${twyReasonSuffix(d)}`;
     }
     return `${fmTil[1]} 区段关闭${twyReasonSuffix(d)}`;
+  }
+  // "TWY U2 ABM ACFT STAND J17 CLSD"（ABM=正侧）
+  const abm = d.match(/TWY\s+([A-Z][\w-]*)\s+ABM\s+(.+?)\s+(?:CLSD|CLOSED)\b/);
+  if (abm) {
+    const pts = twyEndpoints(abm[2]);
+    return `${abm[1]} (${pts[0] ? pts[0] + ' 正侧' : abm[2].trim()}) 关闭${twyReasonSuffix(d)}`;
   }
   const parts = [];
   const segs = [];
