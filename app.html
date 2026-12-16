@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-16-44">
+<meta name="app-build" content="2026-12-17-45">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -1192,6 +1192,83 @@ function notamExpired(expiresStr, id) {
   return Date.now() > e;
 }
 
+// ── 活动区圆心/半径/高度解析（烟花、无人机、障碍物）──
+function parseAreaGeometry(desc) {
+  const d = String(desc || '');
+  const out = {};
+  let m = d.match(/(\d{2})(\d{2})(\d{2}(?:\.\d+)?)([NS])\s*(\d{3})(\d{2})(\d{2}(?:\.\d+)?)([EW])/);
+  if (m) {
+    let lat = (+m[1]) + (+m[2]) / 60 + (+m[3]) / 3600;
+    let lon = (+m[5]) + (+m[6]) / 60 + (+m[7]) / 3600;
+    if (m[4] === 'S') lat = -lat;
+    if (m[8] === 'W') lon = -lon;
+    out.lat = lat; out.lon = lon;
+  } else {
+    m = d.match(/\b([NS])(\d{2})(\d{2})(\d{2}(?:\.\d+)?)\s*([EW])(\d{3})(\d{2})(\d{2}(?:\.\d+)?)/);
+    if (m) {
+      let lat = (+m[2]) + (+m[3]) / 60 + (+m[4]) / 3600;
+      let lon = (+m[6]) + (+m[7]) / 60 + (+m[8]) / 3600;
+      if (m[1] === 'S') lat = -lat;
+      if (m[5] === 'W') lon = -lon;
+      out.lat = lat; out.lon = lon;
+    }
+  }
+  const rm = d.match(/RADIUS(?:\s+OF)?\s*([\d,]+(?:\.\d+)?)\s*(KM|NM|M)\b/i)
+          || d.match(/([\d,]+(?:\.\d+)?)\s*(KM|NM|M)\s+RADIUS/i);
+  if (rm) {
+    const v = parseFloat(rm[1].replace(/,/g, ''));
+    const u = rm[2].toUpperCase();
+    out.radiusNm = u === 'M' ? v / 1852 : (u === 'KM' ? v / 1.852 : v);
+    out.radiusTxt = u === 'M' ? `${v}m` : `${v}${u}`;
+  }
+  if (/FIREWORK|LASER|SEARCHLIGHT|UNMANNED|\bUAV\b|\bUAS\b|\bDRONE\b|BALLOON|OBSTACLE|\bOBST\b|CRANE|无人机|烟花|障碍物|塔吊/i.test(d)) {
+    const hm = d.match(/(?:HEIGHT|HGT|UP\s+TO|MAX(?:IMUM)?(?:\s+HGT)?)\s*[:：]?\s*([\d,]+(?:\.\d+)?)\s*(M|FT|KM)\b\s*\(?\s*(AGL|AMSL)?\s*\)?/i);
+    if (hm) {
+      const v = parseFloat(hm[1].replace(/,/g, ''));
+      const u = hm[2].toUpperCase();
+      const ref = (hm[3] || '').toUpperCase();
+      out.heightTxt = `${v}${u === 'FT' ? 'ft' : (u === 'KM' ? 'km' : 'm')}${ref ? ' ' + ref : ''}`;
+    }
+  }
+  return out;
+}
+function nmBetween(lat1, lon1, lat2, lon2) {
+  const R = 3440.065, p1 = lat1 * Math.PI / 180, p2 = lat2 * Math.PI / 180;
+  const dp = p2 - p1, dl = (lon2 - lon1) * Math.PI / 180;
+  const a = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+function bearingBetween(lat1, lon1, lat2, lon2) {
+  const p1 = lat1 * Math.PI / 180, p2 = lat2 * Math.PI / 180, dl = (lon2 - lon1) * Math.PI / 180;
+  const y = Math.sin(dl) * Math.cos(p2);
+  const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
+function compassDir8(b) {
+  return ['北', '东北', '东', '东南', '南', '西南', '西', '西北'][Math.floor((b + 22.5) / 45) % 8];
+}
+// 机场级通告：按本场坐标补充活动区距离/方位/半径/高度
+function decorateAreaGeometry(list, icao) {
+  const ap = AIRPORTS[icao];
+  for (const n of list) {
+    if (!n || !n.desc) continue;
+    const g = parseAreaGeometry(n.desc);
+    if (g.lat != null) { n.lat = g.lat; n.lon = g.lon; }
+    if (g.radiusNm != null) { n.radius_nm = Math.round(g.radiusNm * 100) / 100; n.radius_txt = g.radiusTxt; }
+    if (g.heightTxt) n.height_txt = g.heightTxt;
+    n.term_ref = 'this';
+    n.covers = [];
+    if (ap && n.lat != null) {
+      const nm = nmBetween(ap.lat, ap.lon, n.lat, n.lon);
+      n.term_nm = Math.round(nm * 10) / 10;
+      const brg = bearingBetween(ap.lat, ap.lon, n.lat, n.lon);
+      n.term_brg = Math.round(brg);
+      n.term_dir = compassDir8(brg);
+      n.covers = (g.radiusNm != null && nm <= g.radiusNm) ? [icao] : [];
+    }
+  }
+}
+
 // ═══════════════════════ NOTAM 分类 (翼展≤36m C类) ═══════════════════════
 function classifyNotam(notam, flightWindow) {
   const desc = notam.desc.toUpperCase();
@@ -1207,6 +1284,19 @@ function classifyNotam(notam, flightWindow) {
   if (/NO INFLUENCE ON TAKEOFF AND LANDING PERFORMANCE|NO IMPACT ON TAKE-?OFF/.test(desc)
       || /对起飞和着陆性能(均)?无影响|对起降性能(均)?无影响|对起飞着陆性能(均)?无影响|对性能无影响|无程序影响/.test(desc)) {
     return 'LOW';
+  }
+  // ── 烟花/激光/无人机活动区：按到本场距离 + 高度判定（机场级以本场为参照）──
+  const areaTerm = parseFloat(notam.term_nm);
+  const areaNear = ((notam.covers || []).length > 0)
+    || (isFinite(areaTerm) && areaTerm <= 30);
+  if (/FIREWORK|LASERS?\b|SEARCHLIGHT|烟花|激光|探照灯/.test(desc) || String(notam.q_code || '').slice(0, 5) === 'QWOLW') {
+    return areaNear ? 'MED' : 'LOW';
+  }
+  if (/UNMANNED\s+(?:ACFT|AIRCRAFT)|\bUAS\b|\bUAV\b|\bDRONE\b|UA\s+ACT|BALLOON|无人机|气球/.test(desc)
+      || ['QWULW', 'QWALW', 'QWMLW'].includes(String(notam.q_code || '').slice(0, 5))) {
+    const lo = notam.q_lower;
+    const opAlt = (lo == null) || lo <= 150;
+    return (areaNear && opAlt) ? 'MED' : 'LOW';
   }
   // MED: 跑道关闭 (EN: RWY 15/33, RWY 14L/32R 等)
   if (['RWY CLSD','RUNWAY CLOSED','RWY DISTANCE REDUCED','TORA CHANGED','TODA CHANGED','ASDA CHANGED','LDA CHANGED'].some(k => desc.includes(k))) return 'MED';
@@ -1267,6 +1357,10 @@ function classifyNotam(notam, flightWindow) {
   // GND CHECK: 翼展/机型限制（非关闭类，不论阈值大小，含仅超大型机受限）
   if (/WING\s*SPAN/.test(desc) && /\d{1,2}\s*M/.test(desc)
       && /MAX(?:IMUM)?|UP TO|NOT MORE THAN|LESS THAN|ONLY|不得|限制/.test(desc)) return 'GND CHECK';
+
+  // GND CHECK: 地面标志磨损/擦除（滑行道中线、边线、方向牌、罗盘坪）
+  if (/MARKING|\bMARK\b|DIRECTION\s+SIGN|标志/.test(desc)
+      && /ERASED|FADED|OBSCURED|WORN|磨损|模糊|不清晰|脱落/.test(desc)) return 'GND CHECK';
 
   // MED: 性能程序受影响
   if (/TAKE-OFF FLIGHT PATH(\s+AREA)?\s+AFFECTED/.test(desc)) return 'MED';
@@ -2188,6 +2282,8 @@ function assembleNotams(icao, manualList, mode, onlineList, flightWindow) {
     }
   }
 
+  // 活动区（烟花/无人机等）先算到本场的距离/方位，分级与摘要都会用到
+  decorateAreaGeometry(notams, icao);
   for (const n of notams) {
     const cat = classifyNotam(n, null);            // 真实等级 (忽略时间窗口)
     n.cat = cat;
@@ -2247,7 +2343,7 @@ function notamSummaryText(n, fallback) {
   // 粘贴/PIB 里偶有缺正文的条目：明确标注，避免显示"详见原文"却无原文可看
   if (!String((n && n.desc) || '').trim()) return '原文正文缺失（PIB/粘贴内容未包含该条正文）';
   let rule = '';
-  try { rule = String(fallback((n && n.desc) || '') || ''); } catch (e) { rule = ''; }
+  try { rule = String(fallback((n && n.desc) || '', n) || ''); } catch (e) { rule = ''; }
   const ai = String((n && n.ai_summary) || '');
   // 生效时段随摘要一起显示：避免"几周连续关闭"的误解（D) 项为 UTC，PIB 正文为北京时间）
   const withSchedule = s => {
@@ -2284,6 +2380,9 @@ function notamSummaryText(n, fallback) {
                  || (rule.includes('障碍灯') && !ai.includes('障碍灯'))
                  || (rule.includes('灯') && !ai.includes('灯'))
                  || (rule.includes('无人机') && !ai.includes('无人机'))
+                 || (rule.includes('烟花') && !ai.includes('烟花'))
+                 || (rule.includes('标志') && /磨损|擦除/.test(rule) && !/标志/.test(ai))
+                 || (/(半径|位于)/.test(rule) && !/(半径|位于)/.test(ai))
                  || (/VDGS|TSAT/.test(rule) && !/VDGS|TSAT/.test(ai))
                  || (rule.includes('程序修订') && !ai.includes('程序修订'))
                  || (rule.includes('方位波动') && !ai.includes('波动'))
@@ -2448,6 +2547,105 @@ function twyClosureLabel(t) {
   return s.replace(/\s*[（(][^）)]*[）)]$/, '').replace(/\s*(?:交叉口)?\s*关闭\s*$/, '').trim();
 }
 
+// ── 活动区几何描述（机场通告与区域通告共用）──
+function areaGeoText(n) {
+  if (!n) return '';
+  const tn = parseFloat(n.term_nm);
+  if (!isFinite(tn)) return '';
+  const ref = n.term_ref === 'dep' ? '起飞机场' : (n.term_ref === 'arr' ? '落地机场' : '本场');
+  const dir = n.term_dir ? `${n.term_dir}侧` : '';
+  return `，位于${ref}${dir}${tn.toFixed(1).replace(/\.0$/, '')}NM`;
+}
+// 日文地名简单中文化（东京都各区/邻县），未收录时保留原文
+const JP_AREA_CN = {
+  'TOSHIMA-KU': '丰岛区', 'SHINJUKU-KU': '新宿区', 'SHIBUYA-KU': '涩谷区', 'MINATO-KU': '港区',
+  'CHIYODA-KU': '千代田区', 'CHUO-KU': '中央区', 'TAITO-KU': '台东区', 'SUMIDA-KU': '墨田区',
+  'KOTO-KU': '江东区', 'SHINAGAWA-KU': '品川区', 'OTA-KU': '大田区', 'MEGURO-KU': '目黑区',
+  'NAKANO-KU': '中野区', 'SUGINAMI-KU': '杉并区', 'NERIMA-KU': '练马区', 'ITABASHI-KU': '板桥区',
+  'KITA-KU': '北区', 'ARAKAWA-KU': '荒川区', 'ADACHI-KU': '足立区', 'KATSUSHIKA-KU': '葛饰区',
+  'EDOGAWA-KU': '江户川区', 'SETAGAYA-KU': '世田谷区'
+};
+const JP_CITY_CN = { TOKYO: '东京', CHIBA: '千叶', KANAGAWA: '神奈川', SAITAMA: '埼玉', OSAKA: '大阪' };
+function areaPlaceCn(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  let area = s, city = '';
+  const m = s.match(/^(.+?)\s+IN\s+([A-Z ]+)$/i);
+  if (m) { area = m[1].trim(); city = m[2].trim().toUpperCase(); }
+  const areaCn = JP_AREA_CN[area.toUpperCase()];
+  const cityCn = JP_CITY_CN[city];
+  if (areaCn) return (cityCn || '') + areaCn;
+  return cityCn ? `${area}（${cityCn}）` : area;
+}
+function areaRadiusText(n, d) {
+  if (n && n.radius_txt) return n.radius_txt;
+  const g = parseAreaGeometry(d);
+  return g.radiusTxt || '';
+}
+function areaHeightText(n, d) {
+  if (n && n.height_txt) return n.height_txt;
+  const g = parseAreaGeometry(d);
+  return g.heightTxt || '';
+}
+// 烟花/激光/探照灯 + 无人机活动：统一中文摘要（带半径/高度/重量/方位距离）
+function summarizeAreaActivity(desc, n) {
+  const d = String(desc || '').toUpperCase();
+  const radius = areaRadiusText(n, desc);
+  const height = areaHeightText(n, desc);
+  if (/FIREWORK|LASERS?\b|SEARCHLIGHT|烟花|激光|探照灯/.test(d)) {
+    const kinds = [];
+    if (/FIREWORK|烟花/.test(d)) kinds.push('烟花');
+    if (/LASERS?\b|激光/.test(d)) kinds.push('激光');
+    if (/SEARCHLIGHT|探照灯/.test(d)) kinds.push('探照灯');
+    const bits = [];
+    if (radius) bits.push(`半径${radius}`);
+    if (height) bits.push(`高${height}`);
+    return `${kinds.join('/')}活动${bits.length ? '（' + bits.join('，') + '）' : ''}${areaGeoText(n)}，注意避让`;
+  }
+  if (/UNMANNED\s+(?:ACFT|AIRCRAFT)|\bUAS\b|\bUAV\b|\bDRONE\b|UA\s+ACT|BALLOON|无人机|气球/.test(d)) {
+    const bits = [];
+    if (radius) bits.push(`半径${radius}`);
+    const wt = d.match(/\bWT\s*[:：]\s*([\d.]+\s*KG)\b/);
+    const num = d.match(/\bNUMBER\s*[:：]\s*(\d+)/);
+    if (wt || num) bits.push([num ? `${num[1]}架` : '', wt ? wt[1].replace(/\s+/g, '').toLowerCase() : ''].filter(Boolean).join('/'));
+    if (height) bits.push(`高${height}`);
+    const pm = String(desc || '').match(/\(([^()]*(?:-KU|-SHI|-CHO|-MACHI|-GUN)[^()]*)\)/i);
+    const place = pm ? areaPlaceCn(pm[1]) : '';
+    const where = place ? `，中心${place}` : '';
+    return `无人机活动${bits.length ? '（' + bits.join('，') + '）' : ''}${where}${areaGeoText(n)}，注意避让`;
+  }
+  return '';
+}
+
+// 地面标志磨损/擦除（滑行道中线、边线、方向牌、罗盘坪）
+function summarizeMarkingErased(desc) {
+  const d = String(desc || '').toUpperCase();
+  if (!/MARKING|\bMARK\b|DIRECTION\s+SIGN|标志/.test(d)) return '';
+  if (!/ERASED|FADED|OBSCURED|WORN|磨损|模糊|不清晰|脱落/.test(d)) return '';
+  const parts = [];
+  const names = [];
+  for (const m of d.matchAll(/TWY\s+CL\s+MARKING\s+FOR\s+([A-Z0-9]+(?:\s*[,/]\s*[A-Z0-9]+)*)/g)) {
+    const v = m[1].replace(/\s+/g, '').replace(/,/g, '/');
+    if (v) names.push(v);
+  }
+  if (names.length) parts.push(`${[...new Set(names)].join('、')} 滑行道中线`);
+  const sides = [];
+  for (const m of d.matchAll(/TWY\s+SIDE\s+STRIPE\s+MARKING\s+FOR\s+([A-Z0-9]+(?:\s*[,/]\s*[A-Z0-9]+)*)/g)) {
+    const v = m[1].replace(/\s+/g, '').replace(/,/g, '/');
+    if (v) sides.push(v);
+  }
+  if (sides.length) parts.push(`${[...new Set(sides)].join('、')} 滑行道边线`);
+  const ds = d.match(/DIRECTION\s+SIGN\s+FOR\s+([A-Z0-9]+)(?:\(([^)]*)\))?/);
+  if (ds) {
+    const ref = ds[2] ? ds[2].replace(/\bINT\s+OF\b/gi, '').trim() : '';
+    parts.push(`${ds[1]}${ref ? `（${ref} 交叉口）` : ''} 地面方向标志`);
+  }
+  if (/COMPASS\s+AREA/.test(d)) parts.push('罗盘校正坪');
+  const partial = /PARTLY\s+ERASED/.test(d);
+  const what = parts.length ? parts.join('、') : '地面标志';
+  return `地面标志${partial ? '部分' : ''}磨损（${what}），滑行时注意`;
+}
+
 // ── 区域(FIR)通告：限制区/禁区/报告区/无人机 ──
 function summarizeArea(n) {
   const desc = String((n && n.desc) || '');
@@ -2461,13 +2659,13 @@ function summarizeArea(n) {
   if (/FLYING CONTROL AREA|FLIGHT DEMONSTRATIONS?|AIR ?SHOW/.test(d)) return summarizeMed(desc);
   if (/RESTRICTED AREA/.test(d)) return `临时限制区${radius}${where} SFC-UNL，未获批禁止飞行`;
   if (/REPORTING ZONE/.test(d)) return `临时报告区${radius}${where}，进入前须向 ATC 报身份/应答机/位置及安保情况`;
+  if (/FIREWORK|LASERS?\b|SEARCHLIGHT/.test(d)) {
+    const act = summarizeAreaActivity(desc, n);
+    if (act) return act;
+  }
   if (/UAV|UAS|UA ACT|DRONE|UNMANNED|BALLOON/.test(d)) {
-    // 距离/方位取服务端算好的"到最近起降场"结果，量化影响程度
-    const tn = parseFloat(n && n.term_nm);
-    const ref = (n && n.term_ref) === 'dep' ? '起飞' : '落地';
-    const dir = (n && n.term_dir) ? `${n.term_dir}侧 ` : '';
-    const dist = isFinite(tn) ? `，位于${ref}机场${dir}${tn.toFixed(1).replace(/\.0$/, '')}NM` : '';
-    return `无人机活动空域${where}${dist}，注意避让`;
+    const act = summarizeAreaActivity(desc, n);
+    if (act) return act;
   }
   if (/AIP\s+RESTRICTION/.test(d)) {
     if (/FLT\s+PLANNING|FLIGHT\s+PLAN|\bFPL\b/.test(d)) return aipFirSummary(d);
@@ -3094,10 +3292,15 @@ function summarizeProcUnavail(desc) {
   return `${proc}不可用`;
 }
 
-function summarizeMed(desc) {
+function summarizeMed(desc, n) {
   const d = desc.toUpperCase();
   const rwyChgMed = summarizeRwyClosureChange(desc);
   if (rwyChgMed) return rwyChgMed;
+  // ── 烟花/激光/无人机活动区（带半径、高度、距本场方位距离）──
+  const areaAct = summarizeAreaActivity(desc, n);
+  if (areaAct) return areaAct;
+  const markingMed = summarizeMarkingErased(desc);
+  if (markingMed) return markingMed;
   const aipSup = summarizeAipSup(desc);
   if (aipSup) return aipSup;
   // ── 中文滑行道关闭（区段/方位/整条）──
@@ -3452,8 +3655,11 @@ function summarizeTwyLight(desc) {
   return `${names.length ? names.slice(0, 4).join('/') + ' ' : ''}${kind}关闭${reason}`;
 }
 
-function summarizeGnd(desc) {
+function summarizeGnd(desc, n) {
   const d = desc.toUpperCase();
+  // ── 地面标志磨损/擦除（滑行道中线、边线、方向牌、罗盘坪）──
+  const markingGnd = summarizeMarkingErased(desc);
+  if (markingGnd) return markingGnd;
   const twyLight = summarizeTwyLight(desc);
   if (twyLight) return twyLight;
   // ── 翼展/机型限制 ──
@@ -3710,8 +3916,13 @@ function summarizeRwyClosureChange(desc) {
   return '';
 }
 
-function summarizeLow(desc) {
+function summarizeLow(desc, n) {
   const d = desc.toUpperCase();
+  // ── 烟花/激光/无人机活动区、地面标志磨损：先给具体摘要 ──
+  const areaActLow = summarizeAreaActivity(desc, n);
+  if (areaActLow) return areaActLow;
+  const markingLow = summarizeMarkingErased(desc);
+  if (markingLow) return markingLow;
   // ── 跑道计划性关闭取消 / 终端进近雷达维护（避免"详见原文"）──
   const rwyChg = summarizeRwyClosureChange(desc);
   if (rwyChg) return rwyChg;
@@ -3776,29 +3987,12 @@ function summarizeLow(desc) {
   // ── 鸟类活动：极简优先 ──
   const bird = summarizeBird(desc);
   if (bird) return bird;
-  // ── 无人机活动（UNMANNED ACFT / UAS / UAV / BVLOS）──
-  if (/UNMANNED\s+(?:ACFT|AIRCRAFT)|BEYOND\s+VISUAL\s+LINE\s+OF\s+SIGHT|\bUAS\b|\bUAV\b|\bDRONE\b|UA\s+ACT|MIL\s+UA/.test(d)) {
-    return /BEYOND\s+VISUAL\s+LINE\s+OF\s+SIGHT|\bBVLOS\b/.test(d) ? '无人机活动（超视距）' : '无人机活动（指定区域）';
-  }
   // ── 障碍灯不工作（OBST LGT U/S），不得写成"临时障碍物" ──
   if (/OBST\s*LGT\s*(?:U\/S|UNSERVICEABLE|OUT OF SERVICE)/.test(d)) {
     const t = d.includes('POWER LINE TOWER') ? '输电塔'
       : (d.includes('CHIMNEY') ? '烟囱'
       : (d.includes('TOWER') ? '塔' : (d.includes('BLDG') ? '建筑' : '')));
     return `障碍灯不工作${t ? '（' + t + '）' : ''}`;
-  }
-  // ── 烟花 / 激光 / 探照灯活动 ──
-  if (/FIREWORK|LASER|SEARCHLIGHT/.test(d)) {
-    const kinds = [];
-    if (/FIREWORK/.test(d)) kinds.push('烟花');
-    if (/LASER/.test(d)) kinds.push('激光');
-    if (/SEARCHLIGHT/.test(d)) kinds.push('探照灯');
-    const r = d.match(/([\d.]+)\s*NM\s+RADIUS/);
-    const h = d.match(/UP TO\s+(\d+)\s*FT\s*AGL/);
-    const bits = [];
-    if (r) bits.push(`半径${r[1]}NM`);
-    if (h) bits.push(`高${h[1]}FT`);
-    return `${kinds.join('/')}活动${bits.length ? '（' + bits.join('，') + '）' : ''}`;
   }
   // ── 施工机械（非塔吊）──
   if (/CONSTRUCTION\s+(?:EQPT|EQUIPMENT)/.test(d)) {
