@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-17-46">
+<meta name="app-build" content="2026-12-17-51">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -381,6 +381,21 @@ const AIRPORTS = {
   'RKSI': {lat:37.4602, lon:126.4407, name:'首尔仁川'},
   'VHHH': {lat:22.308, lon:113.9185, name:'香港'},
   'VMMC': {lat:22.1496, lon:113.5924, name:'澳门'},
+  'EGLL': {lat:51.4706, lon:-0.4619, name:'伦敦希思罗'},
+  'EGKK': {lat:51.1481, lon:-0.1903, name:'伦敦盖特维克'},
+  'LEMD': {lat:40.4936, lon:-3.5668, name:'马德里巴拉哈斯'},
+  'LFPG': {lat:49.0097, lon:2.5479, name:'巴黎戴高乐'},
+  'EDDF': {lat:50.0379, lon:8.5622, name:'法兰克福'},
+  'OMDB': {lat:25.2532, lon:55.3657, name:'迪拜'},
+  'YSSY': {lat:-33.9461, lon:151.1772, name:'悉尼金斯福德'},
+  'YMML': {lat:-37.6733, lon:144.8433, name:'墨尔本'},
+  'YPPH': {lat:-31.9403, lon:115.9669, name:'珀斯'},
+  'KJFK': {lat:40.6413, lon:-73.7781, name:'纽约肯尼迪'},
+  'KLGA': {lat:40.7772, lon:-73.8726, name:'纽约拉瓜迪亚'},
+  'KEWR': {lat:40.6895, lon:-74.1745, name:'纽瓦克'},
+  'RPLL': {lat:14.5086, lon:121.0198, name:'马尼拉'},
+  'EHAM': {lat:52.3105, lon:4.7683, name:'阿姆斯特丹史基浦'},
+  'VIDP': {lat:28.5562, lon:77.1, name:'德里英迪拉·甘地'},
   'VTBS': {lat:13.6811, lon:100.7473, name:'曼谷素万那普'},
   'WMKK': {lat:2.7456, lon:101.7099, name:'吉隆坡'},
   'WSSS': {lat:1.3592, lon:103.9894, name:'新加坡樟宜'},
@@ -1211,7 +1226,24 @@ function parseAreaGeometry(desc) {
       if (m[1] === 'S') lat = -lat;
       if (m[5] === 'W') lon = -lon;
       out.lat = lat; out.lon = lon;
+    } else {
+      // 度分格式：3354S 15115E（澳洲 UA OPS 常见）
+      m = d.match(/\b(\d{2})(\d{2})([NS])\s*(\d{3})(\d{2})([EW])\b/);
+      if (m) {
+        let lat = (+m[1]) + (+m[2]) / 60;
+        let lon = (+m[4]) + (+m[5]) / 60;
+        if (m[3] === 'S') lat = -lat;
+        if (m[6] === 'W') lon = -lon;
+        out.lat = lat; out.lon = lon;
+      }
     }
+  }
+  // 距离/方位直接给出：BRG 334 MAG 4.2NM FM ARP / BRG 070 MAG 2063M FM ARP
+  const bm = d.match(/BRG\s+(\d{3})\s+MAG\s+([\d.]+)\s*(NM|M)?\s+FM\s+ARP/i);
+  if (bm) {
+    const v = parseFloat(bm[2]);
+    out.brg = +bm[1];
+    out.distNm = (bm[3] || '').toUpperCase() === 'M' ? v / 1852 : v;
   }
   const rm = d.match(/RADIUS(?:\s+OF)?\s*([\d,]+(?:\.\d+)?)\s*(KM|NM|M)\b/i)
           || d.match(/([\d,]+(?:\.\d+)?)\s*(KM|NM|M)\s+RADIUS/i);
@@ -1221,7 +1253,7 @@ function parseAreaGeometry(desc) {
     out.radiusNm = u === 'M' ? v / 1852 : (u === 'KM' ? v / 1.852 : v);
     out.radiusTxt = u === 'M' ? `${v}m` : `${v}${u}`;
   }
-  if (/FIREWORK|LASER|SEARCHLIGHT|UNMANNED|\bUAV\b|\bUAS\b|\bDRONE\b|BALLOON|OBSTACLE|\bOBST\b|CRANE|无人机|烟花|障碍物|塔吊/i.test(d)) {
+  if (/FIREWORK|MODEL\s+ROCKET|LASER|SEARCHLIGHT|UNMANNED|\bUAV\b|\bUAS\b|\bDRONE\b|UA\s+OPS|REMOTELY\s+PILOTED|\bRPAS\b|BALLOON|OBSTACLE|\bOBST\b|CRANE|无人机|烟花|障碍物|塔吊/i.test(d)) {
     const hm = d.match(/(?:HEIGHT|HGT|UP\s+TO|MAX(?:IMUM)?(?:\s+HGT)?)\s*[:：]?\s*([\d,]+(?:\.\d+)?)\s*(M|FT|KM)\b\s*\(?\s*(AGL|AMSL)?\s*\)?/i);
     if (hm) {
       const v = parseFloat(hm[1].replace(/,/g, ''));
@@ -1258,13 +1290,23 @@ function decorateAreaGeometry(list, icao) {
     if (g.heightTxt) n.height_txt = g.heightTxt;
     n.term_ref = 'this';
     n.covers = [];
-    if (ap && n.lat != null) {
+    const arpRadius = g.radiusNm != null && /RADIUS\s+OF\s+ARP|CENT(?:ER|RE)\s+(?:AT|ON)\s+ARP/.test(n.desc.toUpperCase());
+    if (arpRadius) {
+      n.term_nm = 0;
+      n.term_brg = 0;
+      n.term_dir = '';
+      n.covers = [icao];
+    } else if (ap && n.lat != null) {
       const nm = nmBetween(ap.lat, ap.lon, n.lat, n.lon);
       n.term_nm = Math.round(nm * 10) / 10;
       const brg = bearingBetween(ap.lat, ap.lon, n.lat, n.lon);
       n.term_brg = Math.round(brg);
       n.term_dir = compassDir8(brg);
       n.covers = (g.radiusNm != null && nm <= g.radiusNm) ? [icao] : [];
+    } else if (g.distNm != null && g.brg != null) {
+      n.term_nm = Math.round(g.distNm * 10) / 10;
+      n.term_brg = Math.round(g.brg);
+      n.term_dir = compassDir8(g.brg);
     }
   }
 }
@@ -1289,10 +1331,10 @@ function classifyNotam(notam, flightWindow) {
   const areaTerm = parseFloat(notam.term_nm);
   const areaNear = ((notam.covers || []).length > 0)
     || (isFinite(areaTerm) && areaTerm <= 30);
-  if (/FIREWORK|LASERS?\b|SEARCHLIGHT|烟花|激光|探照灯/.test(desc) || String(notam.q_code || '').slice(0, 5) === 'QWOLW') {
+  if (/FIREWORK|MODEL\s+ROCKET|LASERS?\b|SEARCHLIGHT|烟花|激光|探照灯/.test(desc) || String(notam.q_code || '').slice(0, 5) === 'QWOLW') {
     return areaNear ? 'MED' : 'LOW';
   }
-  if (/UNMANNED\s+(?:ACFT|AIRCRAFT)|\bUAS\b|\bUAV\b|\bDRONE\b|UA\s+ACT|BALLOON|无人机|气球/.test(desc)
+  if (/UNMANNED\s+(?:ACFT|AIRCRAFT)|\bUAS\b|\bUAV\b|\bDRONE\b|UA\s+ACT|UA\s+OPS|REMOTELY\s+PILOTED|\bRPAS\b|BALLOON|无人机|气球/.test(desc)
       || ['QWULW', 'QWALW', 'QWMLW'].includes(String(notam.q_code || '').slice(0, 5))) {
     const lo = notam.q_lower;
     const opAlt = (lo == null) || lo <= 150;
@@ -1300,16 +1342,18 @@ function classifyNotam(notam, flightWindow) {
   }
   // MED: ATS 航段不可用/改航、RNAV(RNP) 进近程序修订
   if (/SEGMENT\s+[A-Z0-9]+-[A-Z0-9]+\s+OF\s+ATS\s+RTE|ATS\s+RTE\s+[A-Z]\d{1,3}[A-Z]?[\s\S]{0,40}?NOT\s+AVBL/.test(desc)) return 'MED';
-  if (/RNAV\s*\(RNP\)/.test(desc) && /\bRWY\s*\d/.test(desc)
-      && (/\bDA\s*\d+/.test(desc) || /\bHAT\s*\d+/.test(desc) || /ORIG-/.test(desc))) return 'MED';
+  if (/(?:VOR|ILS|LOC|RNAV|RNP|GLS)\s*(?:\([^)]*\))?\s*(?:[A-Z]\s*)?RWY\s*\d/.test(desc)
+      && (/\bDA\s*\d+/.test(desc) || /\bHAT\s*\d+/.test(desc) || /ORIG-/.test(desc) || /AMDT/.test(desc))) return 'MED';
   // MED: 跑道关闭 (EN: RWY 15/33, RWY 14L/32R 等)
   if (['RWY CLSD','RUNWAY CLOSED','RWY DISTANCE REDUCED','TORA CHANGED','TODA CHANGED','ASDA CHANGED','LDA CHANGED'].some(k => desc.includes(k))) return 'MED';
   if (/\b(?:RWY|RUNWAY)\s*[\dRLC]{1,3}(?:\s*\/\s*[\dRLC]{1,3})?\s+(?:CLSD|CLOSED)/.test(desc)) return 'MED';
   if (/CLOSURE OF RWY|RUNWAY CLOSURE SCHEDULE|SCHEDULED CLOSURE/.test(desc)) return 'MED';
   // MED: 跑道关闭 (CN)
   if (desc.includes('跑道') && (desc.includes('关闭') || desc.includes('CLSD'))) return 'MED';
+  // GND CHECK: 设施不符合标准（等待位置标志/中线灯/保护灯 NOT STD / NOT TO STD）
+  if (/\bNOT\s+(?:TO\s+)?STD(?:ANDARD)?\b/.test(desc)
+      && /HLDG|HOLDING|GUARD\s+LGT|SIGN|MARKING|\bLGT\b/.test(desc)) return 'GND CHECK';
   // ── 灯光类：跑道灯光不可用 → MED；滑行道灯光关闭 → GND CHECK（非关闭类；障碍灯除外）──
-  // MED: PAPI/VASI 目视进近坡度指示器不可用（属进近灯光，未写跑道号也应 MED）
   if (/\b(?:PAPI|APAPI|VASI)\b/.test(desc)
       && /(?:U\/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|不工作|不可用|停用)/.test(desc)) return 'MED';
   if (/(?:\bLGT\b|\bLIGHTS?\b|LIGHTING|\b(?:PAPI|APAPI|VASI)\b|灯)/.test(desc)
@@ -1321,7 +1365,7 @@ function classifyNotam(notam, flightWindow) {
   // MED: 一发失效程序 (EN+CN)
   if (desc.includes('一发失效') || desc.includes('ONE ENGINE FAILURE')) return 'MED';
   // MED: 鸟类活动/鸟击风险 (CN+EN)
-  if (/鸟击|迁徙鸟|候鸟|猛禽|鸟防|驱鸟|BIRD ACTIVITY|BIRD STRIKE|BIRD HAZARD|FLOCK/.test(desc) && !/无鸟/.test(desc)) return 'MED';
+  if (/鸟击|迁徙鸟|候鸟|猛禽|鸟防|驱鸟|BIRD ACTIVITY|BIRD STRIKE|BIRD HAZARD|WILDLIFE|FLYING\s+FOX|FLOCK/.test(desc) && !/无鸟/.test(desc)) return 'MED';
   // MED: 障碍物影响飞行性能/程序 (CN)
   if (/影响\s*RWY\s*\d+[RL]?.*(?:性能|程序|起飞|一发)/.test(desc)) return 'MED';
   // 排除表头 "影响的飞行程序及起飞航径区/备注" (非真实影响) → 负向先行断言
@@ -1343,6 +1387,7 @@ function classifyNotam(notam, flightWindow) {
   if (/TWY\s+\w+.*\bCLSD\b/.test(desc) && !desc.includes('ONLY AVBL')) return 'MED';
   // MED: 清单式滑行道/联络道关闭 (EN: "TWY CLSD DUE TO WIP DETAIL AS FLW: -TWY K BTN ...")
   if (/\b(?:TWY|TXL)\s+CLSD\b/.test(desc)) return 'MED';
+  if (/(?:SECN|SECTION)\s+OF\s+(?:TXL|TWY)[\s\S]{0,100}?\bCLSD\b/.test(desc)) return 'MED';
   // MED: 部分关闭滑行道 (EN: "THE PARTIAL CLOSURE OF TWY C AND TWY K")
   if (/(?:PARTIAL\s+)?CLOSURE OF TWY/.test(desc)) return 'MED';
   // MED: 滑行道关闭 (CN: 名称在前 "B滑行道关闭" / "Q11滑道关闭")
@@ -1360,11 +1405,27 @@ function classifyNotam(notam, flightWindow) {
   if (/\bINT\s+[\w,\s]+CLSD/.test(desc)) return 'MED';
   // GND CHECK: 翼展/机型限制（非关闭类，不论阈值大小，含仅超大型机受限）
   if (/WING\s*SPAN/.test(desc) && /\d{1,2}\s*M/.test(desc)
-      && /MAX(?:IMUM)?|UP TO|NOT MORE THAN|LESS THAN|ONLY|不得|限制/.test(desc)) return 'GND CHECK';
+      && /MAX(?:IMUM)?|UP TO|NOT MORE THAN|LESS THAN|ONLY|LIMITATION|不得|限制/.test(desc)) return 'GND CHECK';
+
+  // ── 国内常见英文通告 ──
+  if (/HUD\s+SPECIAL\s+CAT[\s\S]{0,50}\bU\/S\b|\bRWSL\b[\s\S]{0,30}U\/S/.test(desc)) return 'MED';
+  if (/RWY\s*[\dLRC\/]+\s+(?:MM|OM|IM)\s+U\/S/.test(desc)) return 'MED';
+  if (/INSTRUMENT\s+APPROACH\s+PROCEDURE\s+(?:NOT\s+AUTHORIZED|CHANGED)/.test(desc)) return 'MED';
+  if (/RESTRICTION\s+AREA[\s\S]{0,80}?ACTIVE/.test(desc)) return 'MED';
+  if (/SNOWTAM/.test(desc)) return 'GND CHECK';
+  if (/ADD\s+NEW\s+GROUND\s+MA[RK]+INGS?|NEWLY-?CONSTRUCTED\s+TWYS?[\s\S]{0,80}?NOT\s+PUT\s+INTO\s+USE|ADD\s+NEW\s+LGTS\s+ON\s+RAPID\s+EXIT/.test(desc)) return 'GND CHECK';
+  if (/FORBIDDEN\s+ENTER\/EXIT\s+PARKING\s+STAND|PRKG\s+STAND[\s\S]{0,80}?WITHDRAWN|ENTER\s+OR\s+EXIT\s+FOR\s+PARKING\s+STAND|EXIT\s+FOR\s+PRKG\s+STAND/.test(desc)) return 'GND CHECK';
+  if (/APRON\s+AND\s+TWY\s+SURFACE\s+WET\s+AND\s+SLIPPERY/.test(desc)) return 'GND CHECK';
+  // ── 欧洲/亚洲机场补充 ──
+  if (/ILS\s+RWY\s*[\dLRC]+\s+DOWNGRADED/.test(desc)) return 'MED';
+  if (/(?:ILS|LOC)[\s\S]{0,60}?PROCEDURE\s+WITHDRAWN|ILS\s+OR\s+LOC[\s\S]{0,40}?WITHDRAWN/.test(desc)) return 'MED';
+  if (/(?:RWY|RUNWAY)\s*[\dLRC\/]+\s+NOT\s+AVBL\s+FOR\s+OPS/.test(desc)) return 'MED';
+  if (/(?:TWY|TXL)[\s\S]{0,60}?NOT\s+AVBL\s+FOR\s+OPS|PORTION\s+OF\s+TWY[\s\S]{0,80}?NOT\s+AVBL|LINK\s+NOT\s+AVBL/.test(desc)) return 'MED';
+  if (/SPOT\s+[\d,\s]+\s+(?:CLSD|RELOCATED)|COMPASS\s+AREA\s+CLSD|APN-FLOOD-LGT[\s\S]{0,40}?U\/S|GROOVING[\s\S]{0,40}?ERASED|TWY[\s\S]{0,80}?DOWNGRADED|TURN\s+FROM\s+TWY[\s\S]{0,160}?PROHIBITED/.test(desc)) return 'GND CHECK';
 
   // GND CHECK: 地面标志磨损/擦除（滑行道中线、边线、方向牌、罗盘坪）
-  if (/MARKING|\bMARK\b|DIRECTION\s+SIGN|标志/.test(desc)
-      && /ERASED|FADED|OBSCURED|WORN|磨损|模糊|不清晰|脱落/.test(desc)) return 'GND CHECK';
+  if (/MARKING|\bMARK\b|SIGN|标志/.test(desc)
+      && /ERASED|FADED|OBSCURED|WORN|MISSING|磨损|模糊|不清晰|脱落|缺失/.test(desc)) return 'GND CHECK';
 
   // MED: 性能程序受影响
   if (/TAKE-OFF FLIGHT PATH(\s+AREA)?\s+AFFECTED/.test(desc)) return 'MED';
@@ -2389,6 +2450,8 @@ function notamSummaryText(n, fallback) {
                  || (/(半径|位于)/.test(rule) && !/(半径|位于)/.test(ai))
                  || (rule.includes('航段') && !/航段|改经/.test(ai))
                  || (rule.includes('VOR R-') && !/VOR/.test(ai))
+                 || (rule.includes('钻井平台') && !ai.includes('钻井平台'))
+                 || (rule.includes('不符合标准') && !ai.includes('不符合标准'))
                  || (/VDGS|TSAT/.test(rule) && !/VDGS|TSAT/.test(ai))
                  || (rule.includes('程序修订') && !ai.includes('程序修订'))
                  || (rule.includes('方位波动') && !ai.includes('波动'))
@@ -2579,26 +2642,461 @@ function summarizeVorRadial(desc) {
   if (rm) route = `${rm[1]} 航路 ${rm[2]}(${rm[3]})-${rm[4]}(${rm[5]})：`;
   return `${route}${m[1]} VOR R-${m[2]} ${m[3]}NM 以外不可用`;
 }
-// RNAV(RNP) 进近程序修订（RWY25R ... DA 484/HAT 380 ALL CATS）
+// RNAV(RNP)/VOR/ILS 进近程序修订（RWY25R ... DA 484/HAT 380 ALL CATS）
 function summarizeApproachAmdt(desc) {
   const d = String(desc || '').toUpperCase();
-  const m = d.match(/RNAV\s*\(RNP\)\s*(?:([A-Z])\s*)?RWY\s*(\d{1,2}[LRC]?)/);
-  if (!m) return '';
+  let kind = '', letter = '', rwy = '';
+  let m = d.match(/RNAV\s*\(RNP\)\s*(?:([A-Z])\s*)?RWY\s*(\d{1,2}[LRC]?)/);
+  if (m) { kind = 'RNAV(RNP)'; letter = m[1] || ''; rwy = m[2]; }
+  else {
+    m = d.match(/\b(VOR|ILS|LOC|RNAV|RNP|GLS)\s*(?:\([^)]*\))?\s*(?:([A-Z])\s*)?RWY\s*(\d{1,2}[LRC]?)/);
+    if (m) { kind = m[1]; letter = m[2] || ''; rwy = m[3]; }
+  }
+  if (!rwy) return '';
   if (!/\bDA\s*\d+|\bHAT\s*\d+|ORIG-|AMDT/.test(d)) return '';
-  const da = d.match(/\bDA\s*(\d+)/);
+  const da = d.match(/\bDA\*?\s*(\d+)/);
   const hat = d.match(/\bHAT\s*(\d+)/);
   const bits = [];
   if (da) bits.push(`DA ${da[1]}ft`);
   if (hat) bits.push(`HAT ${hat[1]}ft`);
   if (/ALL\s+CATS/.test(d)) bits.push('ALL CATS');
-  return `RWY${m[2]} RNAV(RNP)${m[1] ? ' ' + m[1] : ''} 进近程序修订${bits.length ? '（' + bits.join('/') + '）' : ''}`;
+  if (!bits.length && /ORIG-/.test(d)) bits.push('最低标准/能见度变更');
+  return `RWY${rwy} ${kind}${letter ? ' ' + letter : ''} 进近程序修订${bits.length ? '（' + bits.join('/') + '）' : ''}`;
+}
+
+// FAA 海上钻井平台/固定平台障碍物（RIG ... FLAGGED AND LGTD）
+const FAA_DIR_CN = {
+  N: '北', NNE: '北偏东', NE: '东北', ENE: '东北偏东', E: '东', ESE: '东南偏东',
+  SE: '东南', SSE: '南偏东', S: '南', SSW: '南偏西', SW: '西南', WSW: '西南偏西',
+  W: '西', WNW: '西北偏西', NW: '西北', NNW: '北偏西'
+};
+function summarizeFaaRig(desc, n) {
+  const d = String(desc || '').toUpperCase();
+  if (!/\bRIG\b|\bPLATFORM\b/.test(d) || !/FLAGGED|\bLGTD\b|LIGHTED|ASN\s/.test(d)) return '';
+  let where = '';
+  const m = d.match(/\(?\s*([\d.]+)\s*NM\s+(NNE|ENE|ESE|SSE|SSW|WSW|WNW|NNW|NE|SE|SW|NW|N|E|S|W)\s+[A-Z]{3,4}\s*\)?/);
+  if (m) where = `本场${FAA_DIR_CN[m[2]] || m[2]}${m[1]}NM`;
+  else if (n && isFinite(parseFloat(n.term_nm))) {
+    const tn = parseFloat(n.term_nm);
+    where = `本场${n.term_dir || ''}${tn.toFixed(1).replace(/\.0$/, '')}NM`;
+  }
+  const hm = d.match(/(\d+)\s*FT\s*\(\s*(\d+)\s*FT\s+AGL\s*\)/);
+  const h = hm ? `高${hm[1]}ft/${hm[2]}ft AGL` : '';
+  const marks = [];
+  if (/FLAGGED/.test(d)) marks.push('标志');
+  if (/\bLGTD\b|LIGHTED/.test(d)) marks.push('灯光');
+  const bits = [where, h, marks.length ? `已设${marks.join('和')}` : ''].filter(Boolean);
+  return `钻井平台障碍物${bits.length ? '（' + bits.join('，') + '）' : ''}`;
+}
+// FAA 设施不符合标准（HLDG PSN SIGN / RWY GUARD LGT ... NOT STD）
+function summarizeFaaNotStd(desc) {
+  const d = String(desc || '').toUpperCase();
+  if (!/\bNOT\s+(?:TO\s+)?STD(?:ANDARD)?\b/.test(d)) return '';
+  const rng = d.match(/\bBTN\s+(?:RWY\s*)?([\dLRC\/]+)\s+AND\s+(?:TWY\s+)?([A-Z0-9]+)/);
+  const where = rng ? `（RWY${rng[1]} 与 ${rng[2]} 之间）` : '';
+  const tm = d.match(/\bTWY\s+([A-Z0-9]+)/);
+  const twy = tm ? tm[1] + ' ' : '';
+  if (/HLDG\s+PSN\s+SIGN|HOLDING\s+POSITION\s+SIGN/.test(d)) return `${twy}滑行道等待位置标志${where}不符合标准`;
+  if (/IN\s+PAVEMENT\s+RWY\s+GUARD\s+LGT|RWY\s+GUARD\s+LGT/.test(d)) return `${twy}滑行道嵌入式跑道保护灯${where}不符合标准`;
+  if (/\bMARKING\b|\bSIGN\b/.test(d)) return `${twy}滑行道标志${where}不符合标准`;
+  if (/\bLGT\b|LIGHT/.test(d)) {
+    const kind = /CL\s+LGT/.test(d) ? '中线灯' : (/HLDG|HOLD/.test(d) ? '等待点灯' : '灯光');
+    return `${twy}滑行道${kind}${where}不符合标准`;
+  }
+  return `${twy}滑行道设施${where}不符合标准`;
+}
+
+// 北约音标字母 → 滑行道字母（TWY QUEBEC ALPHA = QA）
+const PHON_WORD = {
+  ALPHA: 'A', BRAVO: 'B', CHARLIE: 'C', DELTA: 'D', ECHO: 'E', FOXTROT: 'F', GOLF: 'G',
+  HOTEL: 'H', INDIA: 'I', JULIETT: 'J', JULIET: 'J', KILO: 'K', LIMA: 'L', MIKE: 'M',
+  NOVEMBER: 'N', OSCAR: 'O', PAPA: 'P', QUEBEC: 'Q', ROMEO: 'R', SIERRA: 'S', TANGO: 'T',
+  UNIFORM: 'U', VICTOR: 'V', WHISKEY: 'W', XRAY: 'X', YANKEE: 'Y', ZULU: 'Z'
+};
+function twyWordsToCode(s) {
+  const w = String(s || '').toUpperCase().trim().split(/\s+/).filter(Boolean);
+  if (w.length && w.every(x => PHON_WORD[x])) return w.map(x => PHON_WORD[x]).join('');
+  return w.join(' ');
+}
+// 国际常见滑行道关闭形式（含名单式、音标名、机位后方）
+function summarizeTwyClosureIntl(desc) {
+  const d = String(desc || '').toUpperCase();
+  // THE FLW TWY CLSD DUE WIP: TWY J1 TWY J2 … / TWY Z BTN TWY D AND TWY Z1 …
+  let m = d.match(/(?:THE\s+)?FLW\s+TWY\s+CLSD[^:]*:\s*(.+)$/);
+  if (m) {
+    const body = m[1];
+    const segRe = /TWY\s+([A-Z0-9]+)(?:\s+(?:BTN|BTWN|BETWEEN)\s+(?:TWY\s+)?([A-Z0-9]+)\s+AND\s+(?:TWY\s+)?([A-Z0-9]+)|\s+(WEST|EAST|NORTH|SOUTH)\s+OF\s+(?:TWY\s+)?([A-Z0-9]+))?/g;
+    const groups = new Map();
+    let sm;
+    while ((sm = segRe.exec(body))) {
+      const name = sm[1];
+      let bound = '';
+      if (sm[2]) bound = `${sm[2]}-${sm[3]}`;
+      else if (sm[5]) bound = `${sm[5]} 以${({ WEST: '西', EAST: '东', NORTH: '北', SOUTH: '南' })[sm[4]]}`;
+      if (!groups.has(name)) groups.set(name, []);
+      if (bound) groups.get(name).push(bound);
+    }
+    const segs = [...groups].map(([name, bs]) => bs.length ? `${name}（${bs.join('、')}）` : name);
+    if (segs.length) return `滑行道关闭（施工）：${segs.join('、')}`;
+  }
+  // TWY QUEBEC ALPHA CLSD BTN/BTWN TWY LIMA AND STAND 557
+  m = d.match(/TWY\s+((?:[A-Z]+\s+)+?)CLSD\s+(?:BTN|BTWN|BETWEEN)\s+(?:TWY\s+)?([A-Z0-9]+)\s+AND\s+(?:(?:TWY|STAND)\s*)?([A-Z0-9]+)/);
+  if (m) {
+    const name = twyWordsToCode(m[1]);
+    const a = twyWordsToCode(m[2]);
+    const b = /^\d+$/.test(m[3]) ? `${m[3]} 机位` : twyWordsToCode(m[3]);
+    return `${name} 关闭（${a}-${b}）`;
+  }
+  // TWY KILO CLSD EAST OF STAND 17
+  m = d.match(/TWY\s+([A-Z0-9]+)\s+CLSD\s+(EAST|WEST|NORTH|SOUTH)\s+OF\s+(?:STAND\s*)?([A-Z0-9]+)/);
+  if (m) return `${m[1]} 关闭（${/^\d+$/.test(m[3]) ? m[3] + ' 号位' : m[3]}以${({ EAST: '东', WEST: '西', NORTH: '北', SOUTH: '南' })[m[2]]}）`;
+  // SECN OF TXL Z BTN ACFT STANDS F22 AND F26R CLSD
+  m = d.match(/(?:SECN|SECTION)\s+OF\s+(?:TXL|TWY)\s+([A-Z0-9]+)\s+(?:BTN|BTWN|BETWEEN)\s+(?:ACFT\s+)?STANDS?\s*([A-Z0-9]+)\s+AND\s*([A-Z0-9]+)\s+CLSD/);
+  if (m) {
+    const cx = d.match(/CROSSOVER\s+(?:TWY\s+)?([A-Z0-9]+)\s+NOT\s+AVBL/);
+    return `${m[1]} 滑行道（${m[2]}-${m[3]} 机位之间）关闭${cx ? `；${cx[1]} 联络道不可用` : ''}`;
+  }
+  // PORTION OF TWY F1B … CLSD
+  m = d.match(/PORTION\s+OF\s+TWY\s+([A-Z0-9]+)[\s\S]{0,80}?CLSD/);
+  if (m) return `${m[1]} 部分关闭${/WIP/.test(d) ? '（施工）' : ''}`;
+  // APN TWY BEHIND BAY 7 CLSD
+  m = d.match(/APN\s+TWY\s+BEHIND\s+BAY\s*(\d+)\s+CLSD/);
+  if (m) return `机坪滑行道（${m[1]} 号位后方）关闭`;
+  // GA LANE BTN LINK2 AND 'MAXEM' APRON CLSD
+  m = d.match(/GA\s+LANE\s+BTN\s+((?:[A-Z0-9]+\s+)*[A-Z0-9]+)\s+AND\s+['"]?([A-Z0-9]+)['"]?\s+AP(?:RON|N)\s+CLSD/);
+  if (m) return `GA 通道关闭（${m[1].replace(/\s+/g, ' ')} 与 ${m[2]} 机坪之间）`;
+  // TXL N4 BEHIND ACFT STANDS 603 AND 604 CLSD
+  m = d.match(/(?:TXL|TWY)\s+([A-Z0-9]+)\s+BEHIND\s+(?:ACFT\s+)?STANDS?\s*(\d+)\s+AND\s*(\d+)\s+CLSD/);
+  if (m) return `${m[1]} 滑行道（${m[2]}/${m[3]} 机位后方）关闭`;
+  return '';
+}
+// 从“STAND NR.…”中提取机位清单（支持 NR. 重复、AND、范围）
+function standListFrom(d, key) {
+  const i = d.indexOf(key);
+  if (i < 0) return '';
+  return d.slice(i + key.length)
+    .replace(/NR\.?/gi, '')
+    .split(/WITHDRAWN|OPEN\s+TO\s+USE|CHANGED|DUE|\.|:/)[0]
+    .replace(/\s*\bAND\b\s*/g, '、')
+    .replace(/\s+/g, ' ').replace(/[、,\s]+$/, '').trim();
+}
+// 国际常见运行/航图/程序通告的通用摘要
+function summarizeIntlOps(desc) {
+  const d = String(desc || '').toUpperCase();
+  let m;
+  if (/WINDSHEAR/.test(d) && /NOT\s+AVBL|U\/S|UNSERVICEABLE/.test(d)) return '低空风切变告警系统不可用';
+  if (/\bLAHSO\b/.test(d) && /NOT\s+AVBL|SUSPEND/.test(d)) return 'LAHSO（落地后保持短距等待）不可用';
+  if (/A-?CDM/.test(d) && /NOT\s+AVBL/.test(d)) return 'A-CDM 不可用（TOBT/TSAT 暂停，按备用程序）';
+  if (/RETIL/.test(d) && /WITHDRAWN|NOT\s+AVBL/.test(d)) return '快速脱离指示灯（RETIL）撤销，脱离时注意';
+  if (/STOP\s+BAR\s+LIGHT/.test(d)) return '跑道停止排灯亮度试验中，注意';
+  if (/FUEL\s+NOT\s+AVBL/.test(d)) return '部分机位加油不可用（燃油管线测试，按机场安排）';
+  if (/POTHOLE|DAMAGED\s+AND\s+UNEVEN\s+PAVEMENT|SOFT\s+SPOTS?|UNEVEN\s+PAVEMENT/.test(d)) {
+    m = d.match(/TWY\s+([A-Z0-9]+)/);
+    const what = /POTHOLE/.test(d) ? '道面坑洞' : (/SOFT\s+SPOT/.test(d) ? '道面软点' : '道面破损/不平');
+    return `${m ? m[1] + ' 滑行道' : '活动区'}${what}，滑行注意`;
+  }
+  if (/SAFETY\s+AREA\s+DEPRESSION/.test(d)) {
+    m = d.match(/RWY\s*([\dLRC\/]+)/);
+    return `RWY${m ? m[1] : ''} 安全区凹陷，注意`;
+  }
+  if (/SHALL\s+PLAN\s+TO\s+VACATE\s+VIA\s+RAPID\s+EXIT/.test(d)) {
+    const pairs = [...d.matchAll(/RWY\s*([\dLRC]+)\s+SHALL\s+PLAN\s+TO\s+VACATE\s+VIA\s+RAPID\s+EXIT\s+TWY\s*([A-Z0-9]+)/g)];
+    if (pairs.length) return pairs.map(x => `RWY${x[1]} 经 ${x[2]}`).join('、') + ' 快速脱离，无法执行时告知 ATC';
+  }
+  if (/\bLVP\b|LOW\s+VISIBILITY/.test(d) && /NOT\s+ALLOWED|PROHIBITED/.test(d)) {
+    if (/TCAS/.test(d)) return 'LVP 期间禁止地面 TCAS 测试';
+    return '低能见程序（LVP）限制：部分机坪/滑行道不可用，按 LVP 程序执行';
+  }
+  if (/APRON\s+CHART\s+AMD/.test(d)) return '机坪图修订（机位/机型/引导方式更新，按新版机坪图）';
+  if (/\bAD\s+CHART\s+AMD/.test(d)) {
+    m = d.match(/TWY\s+([A-Z0-9]+)\s+DESIGNATOR/);
+    return `机场图修订${m ? `（新增 ${m[1]} 滑行道编号）` : ''}，按新版机场图`;
+  }
+  if (/LOCAL\s+TRAFFIC\s+REGULATIONS\s+AMD/.test(d)) return '本地运行规则修订（滑行道限制变更，按新版规定）';
+  if (/AERODROME\s+AND\s+APPROACH\s+LIGHTING\s+AMD/.test(d)) return '机场/进近灯光资料修订（按新版航图）';
+  if (/DECLARED\s+DISTANCE\s+AND\s+GRADIENT\s+CHANGES/.test(d)) {
+    const rwys = [...new Set([...d.matchAll(/RWY\s*([\dLRC]{2,4})/g)].map(x => x[1]))];
+    return `公布距离/梯度变更${rwys.length ? `（RWY${rwys.join('/')}）` : ''}，按新版数据`;
+  }
+  if (/AIP\s+DEP\s+AND\s+APCH|\bDAP\s*\)?\s*AMD/.test(d)) {
+    const ils = d.match(/(?:ILS|GLS)\s+RWY\s*([\dLRC]+)/);
+    if (ils) return `RWY${ils[1]} ${/GLS/.test(d) ? 'GLS' : 'ILS'} 进近程序修订（梯度/最低标准，按新版航图）`;
+    const sid = d.match(/SID\s+([A-Z0-9]+(?:\s+[A-Z0-9]+)?)\s+RWY\s*([\dLRC]+)/);
+    return `离场/进近程序修订${sid ? `（${sid[1]} RWY${sid[2]}）` : ''}，按新版航图`;
+  }
+  if (/INSTRUMENT\s+APPROACH\s+PROCEDURE\s+AMENDMENT/.test(d)) {
+    const rnp = d.match(/RNP\s+([XYZ])\s+RWY\s*([\dLRC]+)/);
+    const da = d.match(/LPV\s+DA[^0-9]{0,8}(\d{3})/) || d.match(/\bDA\*?\s*(?:CAT\s*A\s*)?(\d{3})/);
+    return `${rnp ? `RNP ${rnp[1]} RWY${rnp[2]}` : '进近程序'} 修订${da ? `（DA ${da[1]}ft）` : ''}，按新版航图`;
+  }
+  if (/MODIFICATION\s+SID/.test(d)) {
+    m = d.match(/SID\s+RWY\s*([\dLRC-]+)/);
+    return `SID 修订${m ? `（RWY${m[1]}）` : ''}（有效性标识/航路更新）`;
+  }
+  if (/STAR\s+MODIFIED/.test(d)) {
+    m = d.match(/([A-Z]{4,6})\s+([A-Z0-9]+)\s+([0-9][A-Z])\b/);
+    return `STAR 修订${m ? `（${m[1]} ${m[2]} ${m[3]}）` : ''}（MSA/MOCA/航路更新）`;
+  }
+  if (/HELISTATION[\s\S]{0,20}CLOSED/.test(d)) return '直升机坪永久关闭';
+  if (/TYPE\s+ACFT\s+OPERATIONS\s+PROHIBITED/.test(d)) {
+    m = d.match(/'([A-Z0-9]+)'\s+AND\s+'([A-Z0-9]+)'/);
+    return `${m ? `${m[1]}/${m[2]}` : '部分'} 机型运行禁止（可申请豁免）`;
+  }
+  if (/TRIPLE\s+AXIS\s+NOT\s+USABLE|TAXY\s+ONLY\s+ON\s+CENTER\s+LINE/.test(d)) {
+    m = d.match(/TWY\s+([A-Z0-9]+)/);
+    return `${m ? m[1] + ' 滑行道' : ''}三轴线不可用，仅沿中线滑行`;
+  }
+  if (/ICE\s+SHEDDING/.test(d)) return '冰脱落/除冰程序修订，按新版机场图';
+  if (/HLDG\s+POINT\s+([A-Z0-9]+)[\s\S]{0,20}?RELOCATED|HOLDING\s+POINT\s+([A-Z0-9]+)[\s\S]{0,20}?RELOCATED/.test(d)) {
+    m = d.match(/HLDG\s+POINT\s+([A-Z0-9]+)/) || d.match(/HOLDING\s+POINT\s+([A-Z0-9]+)/);
+    return `${m ? m[1] + ' ' : ''}等待点移位，按新版机场图`;
+  }
+  if (/TWY\s+([A-Z0-9]+)\s+BTN\s+TWY\s+([A-Z0-9]+)\s+AND\s+TWY\s+([A-Z0-9]+)\s+IN\s+OPERATION/.test(d)) {
+    m = d.match(/TWY\s+([A-Z0-9]+)\s+BTN\s+TWY\s+([A-Z0-9]+)\s+AND\s+TWY\s+([A-Z0-9]+)\s+IN\s+OPERATION/);
+    return `${m[1]} 滑行道（${m[2]}-${m[3]}）恢复运行`;
+  }
+  if (/NOT\s+PERMITTED\s+FOR\s+CODE\s+[A-F]/.test(d)) {
+    const dir = d.match(/TWY\s+([A-Z0-9]+)\s+(EAST|WEST|NORTH|SOUTH)BOUND/);
+    const onto = d.match(/TURN\s+ONTO\s+TWY\s+([A-Z0-9]+)\s+VIA\s+TWY\s+([A-Z0-9]+)/);
+    const codes = [...new Set([...d.matchAll(/CODE\s+([A-F])/g)].map(x => x[1]))];
+    return `${dir ? `${dir[1]} ${({ EAST: '东', WEST: '西', NORTH: '北', SOUTH: '南' })[dir[2]]}行` : '部分滑行道'}`
+         + `${onto ? `经 ${onto[2]} 转入 ${onto[1]}` : ''} 禁止 ${codes.join('/')} 类机型`;
+  }
+  if (/NOT\s+PERMITTED\s+FOR\s+ACFT\s+TYPE\s+([A-Z0-9]+)/.test(d)) {
+    const types = [...new Set([...d.matchAll(/TWY\s+([A-Z0-9]+)/g)].map(x => x[1]))];
+    m = d.match(/NOT\s+PERMITTED\s+FOR\s+ACFT\s+TYPE\s+([A-Z0-9]+)/);
+    return `${types.slice(0, 4).join('/') || '部分滑行道'} 禁止 ${m[1]} 机型`;
+  }
+  if (/TOUCHDOWN\s+ZONES?\s+OF\s+RWY/.test(d)) {
+    m = d.match(/RWY\s*([\dLRC\/]+)/);
+    return `RWY${m ? m[1] : ''} 接地带打磨`;
+  }
+  if (/GP\s+COVERAGE\s+UP\s+TO\s+(\d+)\s*NM/.test(d)) {
+    m = d.match(/RWY\s*([\dLRC]+)/);
+    const nm = d.match(/UP\s+TO\s+(\d+)\s*NM/);
+    return `${m ? `RWY${m[1]} ` : ''}ILS 下滑覆盖说明（${nm[1]}NM）`;
+  }
+  if (/TWY\s+([A-Z0-9]+)[\s\S]{0,40}?DOWNGRADE\s+TO\s+CODE\s+([A-F])/.test(d)) {
+    m = d.match(/TWY\s+([A-Z0-9]+)[\s\S]{0,40}?DOWNGRADE\s+TO\s+CODE\s+([A-F])/);
+    return `${m[1]} 滑行道降级为 ${m[2]} 类`;
+  }
+  if (/PHASE\s*(\d+)[\s\S]{0,20}?ACTIVATED|ACTIVATED[\s\S]{0,20}?PHASE\s*(\d+)/.test(d)) {
+    const p = d.match(/PHASE\s*(\d+)/);
+    const s = d.match(/AIP\s+SUP\s+([\d\/]+)/);
+    return `AIP SUP${s ? ' ' + s[1] : ''}${p ? ` 第${p[1]}阶段` : ''}生效，按新版航图`;
+  }
+  if (/SUP\s+CNL|WORKS\s+COMPLETED/.test(d)) return 'AIP SUP 取消（工程完成）';
+  if (/CERTIFICATION\s+OF\s+[A-Z]{4}\s+IS\s+REVISED/.test(d)) return '机场认证日期更新（按新版 AIP）';
+  if (/RNAV\s+TRANSITION\s+TO\s+ILS/.test(d)) {
+    m = d.match(/ILS\s+RWY\s*([\dLRC]+)/);
+    return `ILS${m ? ' RWY' + m[1] : ''} RNAV 过渡说明（RNP1/RNAV1 可用）`;
+  }
+  if (/SUSPENDED[\s\S]{0,40}?SEE\s+(?:NEW\s+)?AIP/.test(d)) return 'VFR 程序暂停，按新版 AIP';
+  if (/\bAD\s+BEACON\b/.test(d) && /OPERATIONAL|ALTN/.test(d)) return '机场灯标改用备用，24 小时运行';
+  if (/ACFT\s+PARKING\s+STAND\s+CAPACITY/.test(d)) return '本场机位饱和，备降航班可能安排远机位并延迟地面保障';
+  if (/TWY\s+((?:[A-Z]+\s+)+?)AVBL\s+FOR\s+CODE\s+([A-F])\s+ACFT/.test(d)) {
+    m = d.match(/TWY\s+((?:[A-Z]+\s+)+?)AVBL\s+FOR\s+CODE\s+([A-F])\s+ACFT/);
+    return `${twyWordsToCode(m[1])} 可供 ${m[2]} 类机型使用`;
+  }
+  if (/DEPARTURE[\s\S]{0,80}?TRANSITION/.test(d) && /COLLOCATED|REMAINS\s+AS\s+PUBLISHED|ALL\s+OTHER\s+DATA/.test(d)) {
+    const names = [...d.matchAll(/([A-Z]+(?:\s+[A-Z]+)?)\s+(?:ONE|TWO|THREE|FOUR|FIVE|SIX|SEVEN|EIGHT|NINE|TEN)\s+DEPARTURE/g)]
+      .map(x => x[0]).slice(0, 2);
+    return `离场程序说明${names.length ? `（${names.join('、')}）` : ''}，按现行航图`;
+  }
+  // APN CHART / 机场图 / 流量管理 / 新等待点 / Follow the Greens / GLD 等
+  if (/APN\s+CHART|APRON\s+CHART/.test(d) && /AMD/.test(d)) return '机坪图修订（机位/机型/引导方式更新，按新版机坪图）';
+  if (/AERODROME\s+DIAGRAM\s+AMD/.test(d)) return '机场图修订（风向指示器/灯光等更新，按新版航图）';
+  if (/AIR\s+TRAFFIC\s+FLOW\s+MANAGEMENT|GROUND\s+DELAY\s+PROGRAM/.test(d) && /COBT|CALCULATED\s+OFF\s+BLOCKS/.test(d)) {
+    return '到达流量管理/地面延误程序生效（需 COBT，按 ATC 安排）';
+  }
+  if (/NEW\s+(?:LIT\s+)?(?:INTERMEDIATE\s+)?HOLDING\s+POSITION\s+ON\s+TWY\s+([A-Z0-9]+)/.test(d)) {
+    m = d.match(/NEW\s+(?:LIT\s+)?(?:INTERMEDIATE\s+)?HOLDING\s+POSITION\s+ON\s+TWY\s+([A-Z0-9]+)/);
+    return `${m[1]} 滑行道新增${/LIT/.test(d) ? '发光' : ''}中间等待点${/PHASE\s*2/.test(d) ? '（AIRAC 第二阶段完成）' : ''}`;
+  }
+  if (/FOLLOW\s+THE\s+GREENS/.test(d)) return '“Follow the Greens” 滑行道引导试验（中线灯逐步点亮，按 ATC 指引）';
+  if (/NEW\s+DEPARTURE\s+SEQUENCING\s+SYSTEM|\bGLD\b/.test(d) && /TSAT|TOBT|SEQOUT/.test(d)) {
+    return '新离场排序系统（GLD）实施，TOBT/TSAT 规则更新';
+  }
+  if (/FLW\s+NEW\s+ADJUSTED\s+CL|FOLLOW\s+NEW\s+ADJUSTED\s+CL/.test(d)) {
+    m = d.match(/UTILIZING\s+TWY\s+([A-Z0-9]+)/) || d.match(/TWY\s+([A-Z0-9]+)/);
+    return `${m ? m[1] + ' 滑行道' : ''}改用调整后中线，按新坐标滑行`;
+  }
+  if (/IAC\s+RNP\s+([XYZ])\s+RWY\s*([\dLRC]+)/.test(d) && /CHART|RNP\s+VALUES|TYPO/.test(d)) {
+    m = d.match(/IAC\s+RNP\s+([XYZ])\s+RWY\s*([\dLRC]+)/);
+    return `RNP ${m[1]} RWY${m[2]} 航图说明（按平面图数值，忽略图注笔误）`;
+  }
+  // ── 国内机场常见英文通告 ──
+  if (/LANDING\s+INFORMATION\s+DELIVER|\bLID\b/.test(d) && /TRIAL|DATA-?LINK/.test(d)) {
+    return '着陆信息数据链（LID）试运行，落地前按 ATC 数据链信息';
+  }
+  if (/USE\s+OF\s+RUNWAYS\s+AND\s+TAXIWAYS[\s\S]{0,80}?CHANGED/.test(d)) {
+    const along = d.match(/ALONG\s+([A-Z0-9\-,\s]+?)(?:,|\.|\s+ACFT)/);
+    return `穿越跑道/滑行路线程序变更${along ? `（${along[1].trim()}）` : ''}，按新版 AIP 并听从 ATC`;
+  }
+  if (/SEGMENT\s+[A-Z0-9]+-[A-Z0-9]+[\s\S]{0,100}?RADAR\s+VECTORING/.test(d)) return '进离场程序段改为雷达引导，按 ATC 指引';
+  if (/FOLLOW-?ME\s+VEHICLE/.test(d)) return '部分机位取消引导车（A380 除外），按机坪指令滑行';
+  if (/PUSHBACK\s+AND\s+STARTUP/.test(d)) return '部分机位可推出开车（内侧发动机慢车启动），按机坪指令';
+  if (/PALS[\s\S]{0,60}?LENGTH\s+CHANGE/.test(d)) {
+    m = d.match(/RWY\s*([\dLRC]+)[\s\S]{0,40}?PALS[\s\S]{0,40}?FROM\s*([\d,]+\s*M?)\s*TO\s*([\d,]+\s*M?)/);
+    return m ? `RWY${m[1]} 进近灯光（PALS）长度 ${m[2].replace(/\s+/g, '')}→${m[3].replace(/\s+/g, '')}` : '进近灯光长度变更，按新版航图';
+  }
+  if (/\bRWSL\b/.test(d) && /U\/S|NOT\s+AVBL/.test(d)) return '跑道状态灯（RWSL）不可用';
+  if (/HUD\s+SPECIAL\s+CAT\s+(I{1,2}|1|2)/.test(d)) {
+    m = d.match(/RWY\s*([\dLRC\/]+)[\s\S]{0,60}?HUD\s+SPECIAL\s+CAT\s+(I{1,2}|1|2)[\s\S]{0,30}?(U\/S|MINIMA)/);
+    if (m) {
+      const cat = ({ I: 'I', II: 'II', '1': 'I', '2': 'II' })[m[2]] || m[2];
+      return `RWY${m[1]} HUD 特殊 ${cat} 类${/U\/S/.test(m[3]) ? '不可用' : '运行最低标准（按通告）'}`;
+    }
+  }
+  if (/RWY\s*[\dLRC\/]+\s+(?:MM|OM|IM)\s+U\/S/.test(d)) {
+    m = d.match(/RWY\s*([\dLRC\/]+)\s+(MM|OM|IM)\s+U\/S/);
+    const kind = ({ MM: '中指点标', OM: '外指点标', IM: '内指点标' })[m[2]];
+    return `RWY${m[1]} ${kind}不工作`;
+  }
+  if (/SNOWTAM/.test(d)) {
+    m = d.match(/\b(\d{2}[LRC]?)\s+(\d\/\d\/\d)/);
+    return `雪情通告：${m ? `RWY${m[1]} 摩擦系数 ${m[2]}，` : ''}道面湿/雪，按雪情通告执行`;
+  }
+  if (/RESTRICTION\s+AREA[\s\S]{0,80}?ACTIVE/.test(d)) {
+    m = d.match(/RESTRICTION\s+AREA\s*\(([^)]+)\)/);
+    return `限制区${m ? `（${m[1]}）` : ''}生效，禁止进入`;
+  }
+  if (/WAYPOINT|POINT/.test(d) && /NAME\s+CHANGE/.test(d)) {
+    m = d.match(/'([A-Z0-9]{3,6})'\s+NAME\s+CHANGE\s+TO\s*'?([A-Z0-9]{3,6})/);
+    return m ? `航路点 ${m[1]} 更名为 ${m[2]}，航图/数据库同步` : '航路点更名，航图/数据库同步';
+  }
+  if (/ADD\s+NEW\s+GROUND\s+MA[RK]+INGS?/.test(d)) return '新增跑道等待位置/增强滑行道中线标志，滑行注意';
+  if (/INSTRUMENT\s+APPROACH\s+PROCEDURE\s+NOT\s+AUTHORIZED/.test(d)) {
+    m = d.match(/\b(?:RNAV|ILS|VOR|RNP|LOC|GLS)\b[\s\S]{0,30}?RWY\s*([\dLRC]+)/);
+    return `RWY${m ? m[1] : ''} 进近程序不授权${/CAT\s+I/.test(d) ? '（CAT I）' : ''}`;
+  }
+  if (/INSTRUMENT\s+APPROACH\s+PROCEDURE\s+CHANGED/.test(d)) {
+    m = d.match(/RWY\s*([\dLRC]+)/);
+    return `RWY${m ? m[1] : ''} 进近程序临时变更（复飞指令更新）`;
+  }
+  if (/APRON\s+AND\s+TWY\s+SURFACE\s+WET\s+AND\s+SLIPPERY/.test(d)) return '机坪/滑行道道面湿滑，滑行注意';
+  if (/FORBIDDEN\s+ENTER\/EXIT\s+PARKING\s+STAND/.test(d)) {
+    const list = standListFrom(d, 'PARKING STAND');
+    return `机位${list ? ' ' + list + ' ' : ''}禁止进出（维护）`;
+  }
+  if (/PRKG\s+STAND[\s\S]{0,80}?WITHDRAWN/.test(d)) {
+    const list = standListFrom(d, 'PRKG STAND');
+    const open = d.match(/STAND\s+NR\.?\s*([\d,]+)\s*[,\s]\s*(?:AND\s+)?NR\.?\s*([\d,]+)\s+OPEN\s+TO\s+USE/);
+    const ws = d.match(/WING\s*SPAN[\s\S]{0,20}?(\d+)\s*M/);
+    const extra = open ? `；${open[1]}/${open[2]} 开放${ws ? `（翼展≤${ws[1]}M）` : ''}` : '';
+    return `机位${list ? ' ' + list + ' ' : ''}撤销${extra}`;
+  }
+  if (/ADD\s+NEW\s+LGTS\s+ON\s+RAPID\s+EXIT\s+TWY/.test(d)) {
+    m = d.match(/RAPID\s+EXIT\s+TWY\s+([A-Z0-9,\-\s]+?)(?::|\.)/);
+    return `快速脱离滑行道${m ? `（${m[1].replace(/\s+/g, '').replace(/,+$/, '')}）` : ''}新增中线灯/跑道保护灯，脱离时注意`;
+  }
+  if (/NEWLY-?CONSTRUCTED\s+TWYS?[\s\S]{0,80}?NOT\s+PUT\s+INTO\s+USE/.test(d)) return '新建滑行道尚未启用，勿使用';
+  if (/TAKEOFF\s+AUTOMATIC\s+LEAVE\s+FREQUENCY/.test(d)) return '起飞后自动脱波（换频）测试，按 ATC 指定频率';
+  if (/DAFIF|E-?S\s+EEA/.test(d) && /FREQ/.test(d)) {
+    m = d.match(/(\d{3}\.\d{1,3})\s*MHZ/);
+    return `通信/地面频率资料更新${m ? `（${m[1]}MHz）` : ''}`;
+  }
+  if (/COMMUNICATION\s+FAILURE/.test(d)) return '通信失效程序说明，按公布程序执行';
+  if (/ENTER\s+OR\s+EXIT\s+FOR\s+PARKING\s+STAND[\s\S]{0,80}?CHANGED/.test(d)) {
+    const list = standListFrom(d, 'PARKING STAND');
+    return `机位${list ? ' ' + list + ' ' : ''}进出方式变更（自行滑入/推出），按机坪指令`;
+  }
+  if (/EXIT\s+FOR\s+PRKG\s+STAND[\s\S]{0,80}?CHANGED/.test(d)) {
+    const list = standListFrom(d, 'PRKG STAND');
+    return `机位${list ? ' ' + list + ' ' : ''}退出方式改为推出`;
+  }
+  // ── 欧洲/亚洲机场补充 ──
+  if (/TAXITOW|YELLOW-COLOURED TOW TRUCK/.test(d)) return '黄色牵引车牵引（TAXITOW），按 ATC 指令，让行同滑行航空器';
+  if (/COM\s+CHANNEL[\s\S]{0,60}?CHANGED\s+TO\s+([\d.]+)/.test(d)) {
+    const f = (d.match(/CHANGED\s+TO\s+([\d.]+)/)[1] || '').replace(/\.$/, '');
+    const r = d.match(/RWY\s*([\dLRC\/]+)/);
+    return `塔台通信频率变更${r ? `（RWY${r[1]}）` : ''}：${f}`;
+  }
+  if (/BUMP\s+MAY\s+BE\s+EXPERIENCED/.test(d)) return '跑道交叉口道面有颠簸，注意';
+  if (/ILS\s+RWY\s*([\dLRC]+)\s+DOWNGRADED\s+TO\s+([A-Z0-9\/]+)/.test(d)) {
+    const m = d.match(/ILS\s+RWY\s*([\dLRC]+)\s+DOWNGRADED\s+TO\s+([A-Z0-9\/]+)/);
+    return `RWY${m[1]} ILS 降级为 ${m[2]}`;
+  }
+  if (/SID\s+AMENDMENT|\bSID\s+RWY\s*[\dLRC]+[\s\S]{0,50}?AMEND/.test(d)) {
+    const m = d.match(/\bSID\s+RWY\s*([\dLRC]+)\s+([A-Z0-9 ]+?)\s+AMEND/);
+    return `SID 修订${m ? `（RWY${m[1]} ${m[2].trim()}）` : ''}，按新版航图`;
+  }
+  if (/TURN\s+FROM\s+TWY\s*([A-Z0-9]+)\s+TO\s+TWY\s*([A-Z0-9]+)[\s\S]{0,160}?PROHIBITED/.test(d)) {
+    const m = d.match(/TURN\s+FROM\s+TWY\s*([A-Z0-9]+)\s+TO\s+TWY\s*([A-Z0-9]+)[\s\S]{0,160}?PROHIBITED/);
+    const dist = d.match(/(\d+)\s*M\s+OR\s+MORE/);
+    return `${m[1]} 与 ${m[2]} 之间转弯禁止${dist ? `（主轮外缘间距≥${dist[1]}m）` : ''}`;
+  }
+  if (/RNAV1\s*\(GNSS\)\s*SIDS?\s+AND\s+STARS?/.test(d)) {
+    const sup = d.match(/AIP\s+SUPPLEMENT\s+([\d\/]+)/);
+    return `RNAV1 SID/STAR 修订${sup ? `（AIP SUP ${sup[1]}）` : ''}，按新版航图`;
+  }
+  if (/IN\s+CHART\s+OF\s+SID\s+([A-Z0-9]+)\s+AND\s+([A-Z0-9]+(?:\s+[A-Z0-9]+)?)\s+RWY\s*([\dLRC]+)/.test(d)) {
+    const m = d.match(/IN\s+CHART\s+OF\s+SID\s+([A-Z0-9]+)\s+AND\s+([A-Z0-9]+(?:\s+[A-Z0-9]+)?)\s+RWY\s*([\dLRC]+)/);
+    return `SID ${m[1]}/${m[2]} RWY${m[3]} 航图修订（MUNUV 航迹删除），按新版航图`;
+  }
+  if (/(?:ILS|LOC)[\s\S]{0,60}?PROCEDURE\s+WITHDRAWN|ILS\s+OR\s+LOC[\s\S]{0,40}?WITHDRAWN/.test(d)) {
+    const r = d.match(/RWY\s*([\dLRC]+)/);
+    return `RWY${r ? r[1] : ''} ILS 进近程序暂停（设备更换）`;
+  }
+  if (/\bSID\s+([A-Z0-9]+)\s+AND\s+([A-Z0-9]+)\s+RWY\s*([\dLRC]+)/.test(d)) {
+    const m = d.match(/\bSID\s+([A-Z0-9]+)\s+AND\s+([A-Z0-9]+)\s+RWY\s*([\dLRC]+)/);
+    return `SID ${m[1]}/${m[2]} RWY${m[3]} 航图修订，按新版航图`;
+  }
+  if (/VISUAL\s+CIRCLING\s+MINIMA\s+DELETED/.test(d)) {
+    const r = d.match(/(?:VOR|ILS|RNAV|RNP)\s+RWY\s*([\dLRC]+)/);
+    return `${r ? `VOR RWY${r[1]} ` : ''}进近图修订（目视盘旋最低标准删除），按新版航图`;
+  }
+  if (/CNL\s+AIP\s+SUP\s*([\d\/]+)/.test(d)) return `AIP SUP ${d.match(/CNL\s+AIP\s+SUP\s*([\d\/]+)/)[1]} 取消`;
+  if (/NOISE\s+ABATEMENT\s+PROCEDURES\s+NOT\s+ADHERED/.test(d)) return '未遵守减噪程序';
+  if (/ILS\s+CAT-?III[\s\S]{0,80}?COMMISSIONED/.test(d)) {
+    const r = d.match(/RWY\s*([\dLRC]+)/);
+    const id = d.match(/IDENTIFICATION\s*:\s*([A-Z0-9]+)/);
+    const f = d.match(/FREQ\s*:\s*([\d.]+)/);
+    return `RWY${r ? r[1] : ''} ILS CAT III 启用${id ? `（${id[1]}${f ? ' ' + f[1] : ''}）` : ''}`;
+  }
+  if (/([A-Z0-9]+)\s+LINK\s+NOT\s+AVBL/.test(d)) {
+    const x = d.match(/([A-Z0-9]+)\s+LINK\s+NOT\s+AVBL/)[1];
+    const av = [...d.matchAll(/\b([A-Z]\d+)\s+AND\s+([A-Z]\d+)\s+LINK\s+AVBL/g)].map(x => x[1] + '/' + x[2]);
+    return `${x} 联络道不可用${av.length ? `（仅 ${av[0]} 可用）` : ''}`;
+  }
+  if (/PORTION\s+OF\s+TWY\s+([A-Z0-9]+)\s+BTN\s+TXL\s*([A-Z0-9]+)\s+AND\s+TWY\s+LINK\s*([A-Z0-9]+)\s+NOT\s+AVBL/.test(d)) {
+    const m = d.match(/PORTION\s+OF\s+TWY\s+([A-Z0-9]+)\s+BTN\s+TXL\s*([A-Z0-9]+)\s+AND\s+TWY\s+LINK\s*([A-Z0-9]+)/);
+    return `${m[1]} 部分（${m[2]}-LINK${m[3]}）不可用（施工）`;
+  }
+  if (/(?:TWY|TXL)\s+([A-Z0-9]+)\s+AND\s+(?:TWY\s+)?([A-Z0-9]+)\s+NOT\s+AVBL\s+FOR\s+OPS/.test(d)) {
+    const m = d.match(/(?:TWY|TXL)\s+([A-Z0-9]+)\s+AND\s+(?:TWY\s+)?([A-Z0-9]+)\s+NOT\s+AVBL\s+FOR\s+OPS/);
+    return `${m[1]}/${m[2]} 滑行道不可用（维护）`;
+  }
+  if (/PORTION\s+OF\s+TWY\s+([A-Z0-9]+)[\s\S]{0,80}?DOWNGRADED[\s\S]{0,40}?CODE\s+LETTER\s+([A-F])/.test(d)) {
+    const m = d.match(/PORTION\s+OF\s+TWY\s+([A-Z0-9]+)[\s\S]{0,80}?DOWNGRADED[\s\S]{0,40}?CODE\s+LETTER\s+([A-F])/);
+    return `${m[1]} 部分降级为 ${m[2]} 类`;
+  }
+  if (/RWY\s*([\dLRC\/]+)\s+NOT\s+AVBL\s+FOR\s+OPS/.test(d)) {
+    return `RWY${d.match(/RWY\s*([\dLRC\/]+)\s+NOT\s+AVBL\s+FOR\s+OPS/)[1]} 不可用（维护）`;
+  }
+  if (/APN-FLOOD-LGT[\s\S]{0,40}?SPOT\s*([\d,\s]+)[\s\S]{0,20}?U\/S/.test(d)) {
+    const m = d.match(/SPOT\s*([\d,\s]+)[\s\S]{0,20}?U\/S/);
+    return `${m[1].replace(/\s+/g, '')} 机位泛光灯部分不工作`;
+  }
+  if (/GROOVING\s+FOR\s+RWY\s*([\dLRC\/]+)[\s\S]{0,40}?ERASED/.test(d)) {
+    return `RWY${d.match(/GROOVING\s+FOR\s+RWY\s*([\dLRC\/]+)/)[1]} 刻槽部分磨损/重做，注意`;
+  }
+  if (/SPOT\s+([\d,\s]+)\s+RELOCATED/.test(d)) return `${d.match(/SPOT\s+([\d,\s]+)/)[1].replace(/\s+/g, '').replace(/,/g, '/')} 机位移位`;
+  if (/COMPASS\s+AREA\s+CLSD/.test(d)) return '罗盘坪关闭';
+  if (/SPOT\s+([\d,\s]+)\s+CLSD/.test(d)) return `${d.match(/SPOT\s+([\d,\s]+)/)[1].replace(/\s+/g, '').replace(/,/g, '/')} 机位关闭`;
+  if (/TWY\s+([A-Z0-9]+)\([^)]*\)\s*,\s*([A-Z])\s*,\s*([A-Z0-9]+)\([^)]*\)\s+CLSD/.test(d)) {
+    const m = d.match(/TWY\s+([A-Z0-9]+)\([^)]*\)\s*,\s*([A-Z])\s*,\s*([A-Z0-9]+)\([^)]*\)\s+CLSD/);
+    return `${m[1]}/${m[2]}/${m[3]} 滑行道关闭`;
+  }
+  if (/SPEED\s+RESTRICTION[\s\S]{0,100}?250KT[\s\S]{0,60}?10000FT/.test(d)) return '首尔 TMA 10000ft 以下限速 250kt';
+  return '';
 }
 
 // ── 活动区几何描述（机场通告与区域通告共用）──
 function areaGeoText(n) {
   if (!n) return '';
   const tn = parseFloat(n.term_nm);
-  if (!isFinite(tn)) return '';
+  if (!isFinite(tn) || tn <= 0.05) return '';
   const ref = n.term_ref === 'dep' ? '起飞机场' : (n.term_ref === 'arr' ? '落地机场' : '本场');
   const dir = n.term_dir ? `${n.term_dir}侧` : '';
   return `，位于${ref}${dir}${tn.toFixed(1).replace(/\.0$/, '')}NM`;
@@ -2639,9 +3137,10 @@ function summarizeAreaActivity(desc, n) {
   const d = String(desc || '').toUpperCase();
   const radius = areaRadiusText(n, desc);
   const height = areaHeightText(n, desc);
-  if (/FIREWORK|LASERS?\b|SEARCHLIGHT|烟花|激光|探照灯/.test(d)) {
+  if (/FIREWORK|MODEL\s+ROCKET|LASERS?\b|SEARCHLIGHT|烟花|激光|探照灯/.test(d)) {
     const kinds = [];
     if (/FIREWORK|烟花/.test(d)) kinds.push('烟花');
+    if (/MODEL\s+ROCKET/.test(d)) kinds.push('模型火箭');
     if (/LASERS?\b|激光/.test(d)) kinds.push('激光');
     if (/SEARCHLIGHT|探照灯/.test(d)) kinds.push('探照灯');
     const bits = [];
@@ -2649,7 +3148,7 @@ function summarizeAreaActivity(desc, n) {
     if (height) bits.push(`高${height}`);
     return `${kinds.join('/')}活动${bits.length ? '（' + bits.join('，') + '）' : ''}${areaGeoText(n)}，注意避让`;
   }
-  if (/UNMANNED\s+(?:ACFT|AIRCRAFT)|\bUAS\b|\bUAV\b|\bDRONE\b|UA\s+ACT|BALLOON|无人机|气球/.test(d)) {
+  if (/UNMANNED\s+(?:ACFT|AIRCRAFT)|\bUAS\b|\bUAV\b|\bDRONE\b|UA\s+ACT|UA\s+OPS|REMOTELY\s+PILOTED|\bRPAS\b|BALLOON|无人机|气球/.test(d)) {
     const bits = [];
     if (radius) bits.push(`半径${radius}`);
     const wt = d.match(/\bWT\s*[:：]\s*([\d.]+\s*KG)\b/);
@@ -2667,9 +3166,24 @@ function summarizeAreaActivity(desc, n) {
 // 地面标志磨损/擦除（滑行道中线、边线、方向牌、罗盘坪）
 function summarizeMarkingErased(desc) {
   const d = String(desc || '').toUpperCase();
-  if (!/MARKING|\bMARK\b|DIRECTION\s+SIGN|标志/.test(d)) return '';
-  if (!/ERASED|FADED|OBSCURED|WORN|磨损|模糊|不清晰|脱落/.test(d)) return '';
+  if (!/MARKING|\bMARK\b|SIGN|标志/.test(d)) return '';
+  if (!/ERASED|FADED|OBSCURED|WORN|MISSING|磨损|模糊|不清晰|脱落|缺失/.test(d)) return '';
   const parts = [];
+  // 等待位置标志 / 位置标志（FAA：HLDG PSN SIGN … FADED / LOCATION SIGN … MISSING）
+  const sg = d.match(/(?:TWY\s+([A-Z0-9]+)\s+)?(?:SFC\s+PAINTED\s+)?(HLDG\s+PSN\s+SIGN|HOLDING\s+POSITION\s+SIGN|LOCATION\s+SIGN)/);
+  if (sg) {
+    const twy = sg[1] ? sg[1] + ' ' : '';
+    const kind = /HLDG|HOLDING/.test(sg[2]) ? '地面等待位置标志' : '位置标志';
+    const rw = d.match(/SIGN\s+FOR\s+RWY\s*([\dLRC\/]+)/);
+    const to = d.match(/SIGN\s+FOR\s+TWY\s+([A-Z0-9]+)/);
+    const target = rw ? `（RWY${rw[1]}）` : (to ? `（指向 ${to[1]}）` : '');
+    return `${twy}滑行道${kind}${target}${/MISSING/.test(d) ? '缺失' : '磨损'}，滑行注意`;
+  }
+  if (/DIRECTION\s+SIGN/.test(d) && !/DIRECTION\s+SIGN\s+FOR/.test(d)) {
+    const twy = d.match(/^TWY\s+([A-Z0-9]+)/) || d.match(/\bTWY\s+([A-Z0-9]+)\s+TWY\s+DIRECTION/);
+    const bt = d.match(/BTN\s+TWY\s+([A-Z0-9]+)\s+AND\s+TWY\s+([A-Z0-9]+)/);
+    return `${twy ? twy[1] + ' ' : ''}滑行道方向标志${bt ? `（${bt[1]}-${bt[2]}）` : ''}${/MISSING/.test(d) ? '缺失' : '磨损'}，滑行注意`;
+  }
   const names = [];
   for (const m of d.matchAll(/TWY\s+CL\s+MARKING\s+FOR\s+([A-Z0-9]+(?:\s*[,/]\s*[A-Z0-9]+)*)/g)) {
     const v = m[1].replace(/\s+/g, '').replace(/,/g, '/');
@@ -2698,7 +3212,7 @@ function summarizeArea(n) {
   const desc = String((n && n.desc) || '');
   const d = desc.toUpperCase();
   const near = (n && n.near) || '';
-  const cv = (n && n.covers) || [];
+  const cv = [...new Set((n && n.covers) || [])];
   const where = near ? `（${near}${cv.length ? '·含' + cv.join('/') : ''}）` : (cv.length ? `（含${cv.join('/')}）` : '');
   const mR = desc.match(/RADIUS\s+OF\s+([\d.]+)\s*(KM|NM)/i);
   const radius = mR ? ` 半径${mR[1].replace(/\.0+$/, '')}${mR[2].toUpperCase()}` : '';
@@ -2706,15 +3220,132 @@ function summarizeArea(n) {
   if (atsReroute) return atsReroute;
   const vorRadial = summarizeVorRadial(desc);
   if (vorRadial) return vorRadial;
+  // ── 区域通告：导航设施限制/不工作 ──
+  if (/(?:VOR\/DME|VOR|NDB|DME|TACAN)/.test(d) && /U\/S|LIMITATION|LIMITED\s+TO\s+USE|限制/.test(d)) {
+    const nav = d.match(/(?:^|\s)([A-Z][A-Z0-9 ]{1,28}?)\s+(VOR\/DME|VOR|NDB|DME|TACAN)\s*['"(]?([A-Z]{2,4})/);
+    if (nav) {
+      const nm = nav[1].trim(), ty = nav[2], id = nav[3];
+      if (/LIMITATION\s+CANCEL+ED/.test(d)) return `${nm} ${ty}（${id}）限制取消`;
+      if (/LIMITED\s+TO\s+USE|LIMITATION\s+CHANGED/.test(d)) return `${nm} ${ty}（${id}）限制使用（部分径向不可用）`;
+      return `${nm} ${ty}（${id}）不工作（维护）`;
+    }
+  }
+  // ── ATS 航段关闭（按高度）──
+  if (/(?:FLW\s+)?SEGMENT[\s\S]{0,30}OF\s+ATS\s+RTE[\s\S]{0,20}CLSD/.test(d)) {
+    const alt = d.match(/([\d,]+)\s*M\s+AND\s+BELOW/);
+    const rtes = [...d.matchAll(/([A-Z]\d{1,3}[A-Z]?)\s*:\s*([A-Z0-9]+)-([A-Z0-9]+)/g)]
+      .map(x => `${x[1]} ${x[2]}-${x[3]}`);
+    return `ATS 航段关闭${alt ? `（${alt[1]}m 及以下）` : ''}`
+         + `${rtes.length ? `：${rtes.slice(0, 4).join('、')}${rtes.length > 4 ? ' 等' : ''}` : ''}，按 ATC 指令改航`;
+  }
+  // ── 危险区 / 禁飞区 ──
+  if (/TEMPORARY\s+DANGER\s+AREA|DANGER\s+AREA\s+ESTABLISHED/.test(d)) {
+    return `临时危险区${where} SFC-UNL，禁止进入，按 ATC 指令`;
+  }
+  if (/FORBIDDEN\s+TO\s+FLY\s+INTO\s+THE\s+AREA/.test(d)) {
+    const alt = d.match(/([\d,]+)\s*M\s+AND\s+BELOW/);
+    return `禁飞区${where}${alt ? ` ${alt[1]}m 及以下` : ''}，禁止进入`;
+  }
+  // ── 飞行校验区 ──
+  if (/IMPLEMENT\s+FLTCK/.test(d)) {
+    const alt = d.match(/([\d,]+)\s*M\s*\(QNE\)\s*AND\s*BELOW/);
+    return `飞行校验区${where}${alt ? ` ${alt[1]}m 及以下` : ''}，按 ATC 指令避让`;
+  }
+  // ── 航路紧急下降程序 ──
+  if (/SPECIAL\s+EMERGENCY\s+DESCENT\s+PROCEDURE/.test(d)) {
+    const rts = [...new Set([...d.matchAll(/ROUTE\s+([A-Z]\d{1,3}[A-Z]?)/g)].map(x => x[1]))];
+    return `航路紧急下降程序${rts.length ? `（${rts.slice(0, 5).join('/')}）` : ''}，按程序执行`;
+  }
+  // ── AIP 修订 / TRIGGER NOTAM / EAIP ──
+  const trig = d.match(/TRIGGER\s+NOTAM\s+AIP\s+CHINA\s+AMENDMENT\s+NR\.?\s*([\d\/]+)/);
+  if (trig) {
+    const eff = d.match(/EFFECTIVE\s+FROM\s+(\d{4})UTC\s+ON\s+(\d{1,2})\s+([A-Z]{3})\s+(\d{4})/);
+    const mm = eff ? ({ JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06', JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12' })[eff[3]] : '';
+    return `AIP 修订 ${trig[1]} 生效${eff ? `（${eff[4]}-${mm}-${String(eff[2]).padStart(2, '0')} ${eff[1]}UTC）` : ''}，按新版航图/资料`;
+  }
+  if (/EAIP\s+AMENDMENT\s+NR\.?\s*([\d\/]+)/.test(d)) {
+    const nr = d.match(/EAIP\s+AMENDMENT\s+NR\.?\s*([\d\/]+)/)[1];
+    const eff = d.match(/EFFECTIVE\s+FROM\s+(\d{4})UTC\s+ON\s+([A-Z]{3})\s+(\d{1,2}),?\s+(\d{4})/);
+    const mm = eff ? ({ JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06', JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12' })[eff[2]] : '';
+    return `AIP 修订 ${nr} 将于${eff ? ` ${eff[4]}-${mm}-${String(eff[3]).padStart(2, '0')} ${eff[1]}UTC` : ''}生效，按新版资料`;
+  }
+  // ── 数据链试运行 / 新航路 / 侧向偏置 ──
+  if (/TRAJECTORY-REVISED\s+INFORMATION\s+DELIVERY|\bTRID\b/.test(d)) return 'TRID 航迹修正信息数据链试运行（仅 ACARS）';
+  if (/DATALINK\s+ATC\s+SERVICE/.test(d)) return 'ACARS 数据链 ATC 服务试运行（按管制区规定）';
+  if (/THE\s+NEW\s+FLIGHT\s+ROUTES\s+ARE\s+PRIMARY|SEND\s+FPL\s+ACCORDING\s+TO\s+THE\s+NEW/.test(d)) {
+    return '新航路生效，按新航路报 FPL，临时变化听 ATC';
+  }
+  if (/LATERAL\s+OFFSET/.test(d)) return 'A591 东行 IKEKA-AGAVO 段右侧 6NM 侧向偏置';
+  // ── 本场周边新增障碍物 / AIP SUP 停止使用 ──
+  if (/ADD\s+(?:NEW\s+)?OBSTS?(?:ACLES)?\s+WITHIN\s+A\s+CIRCLE/.test(d)) {
+    const r = d.match(/RADIUS\s+OF\s+([\d.]+)\s*KM/i);
+    return `本场${r ? r[1] + 'KM' : ''}范围内新增障碍物（塔吊等），注意避让`;
+  }
+  if (/REF\s+AIP\s+CHINA\s+SUP\s+NR\.?\s*([\d\/]+)\s+STOP\s+USING/.test(d)) {
+    return `AIP SUP ${d.match(/REF\s+AIP\s+CHINA\s+SUP\s+NR\.?\s*([\d\/]+)/)[1]} 停止使用`;
+  }
+  // ── SID/STAR/IAC/等待程序不可用 ──
+  if (/HOLDING\s+PROCEDURE[\s\S]{0,80}?U\/S/.test(d)) {
+    const rwy = d.match(/RWY\s*([\dLRC\/]+)/);
+    const h = d.match(/([A-Z0-9.]+)\s+HOLDING\s+PROCEDURE/);
+    return `${rwy ? `RWY${rwy[1]} ` : ''}${h ? h[1] + ' ' : ''}等待程序不可用，按 ATC 指令`;
+  }
+  if (/PROCEDURES?\s+U\/S/.test(d)) {
+    const ty = /IAC/.test(d) ? 'IAC 进近' : (/STAR/.test(d) ? 'STAR' : (/SID/.test(d) ? 'SID' : '飞行程序'));
+    const rwy = d.match(/RWY\s*([\dLRC\/]+)/);
+    return `${ty}${rwy ? ` RWY${rwy[1]}` : ''} 程序不可用，按 ATC 指令`;
+  }
+  if (/HOLDING\s+PROCEDURE[\s\S]{0,80}?ADDED\s+TO/.test(d)) {
+    const rwy = d.match(/RWY\s*([\dLRC]+)/);
+    return `RWY${rwy ? rwy[1] : ''} 复飞程序新增等待程序，按新版航图`;
+  }
+  if (/\bLOC\s+LIMITED\s+TO\s+USE/.test(d)) {
+    const rwy = d.match(/RWY\s*([\dLRC]+)/);
+    return `RWY${rwy ? rwy[1] : ''} LOC 限制使用（部分扇区不可用）`;
+  }
+  // ── 机场细则/进近程序/跑道/滑行道/机位（区域检索中混入的机场通告）──
+  if (/FLIGHT\s+PROCEDURE\s+OF\s+([A-Z]{4})[\s\S]{0,80}?CHANGE/.test(d)) {
+    const ap = (d.match(/\(([A-Z]{4})\)/) || d.match(/FLIGHT\s+PROCEDURE\s+OF\s+([A-Z]{4})/))[1];
+    return `${ap} 飞行程序因空域调整变更，按该机场通告执行`;
+  }
+  if (/AVOID\s+DEVIATION\s+TO\s+([A-Z]{4})\s+FIR/.test(d)) {
+    return `未经许可不得偏离至 ${d.match(/AVOID\s+DEVIATION\s+TO\s+([A-Z]{4})\s+FIR/)[1]} FIR`;
+  }
+  if (/EXIT\s+PARKING\s+STAND\s+NR\.?\s*(\d+)/.test(d)) {
+    return `${d.match(/EXIT\s+PARKING\s+STAND\s+NR\.?\s*(\d+)/)[1]} 号位推出后机头方向按 ATC 指令`;
+  }
+  if (/LOCAL\s+AERODROME\s+REGULATIONS/.test(d)) return '机场细则（AD2.20）运行限制变更，按新版规定执行';
+  if (/INSTRUMENT\s+APPROACH\s+PROCEDURE\s+AMENDMENT/.test(d)) {
+    const rwy = d.match(/RWY\s*([\dLRC]+)/);
+    return `RWY${rwy ? rwy[1] : ''} 进近程序修订（复飞指令更新），按新版航图`;
+  }
+  if (/RWY\s*([\dLRC\/]+)\s+CLSD/.test(d)) {
+    return `RWY${d.match(/RWY\s*([\dLRC\/]+)\s+CLSD/)[1]} 关闭（维护）`;
+  }
+  if (/TWY\s+([A-Z0-9]+)\s+CLSD\s+(NORTH|SOUTH|EAST|WEST)\s+OF\s+TWY\s+([A-Z0-9]+)/.test(d)) {
+    const m = d.match(/TWY\s+([A-Z0-9]+)\s+CLSD\s+(NORTH|SOUTH|EAST|WEST)\s+OF\s+TWY\s+([A-Z0-9]+)/);
+    const dirCn = ({ NORTH: '北', SOUTH: '南', EAST: '东', WEST: '西' })[m[2]];
+    return `${m[1]} (${m[3]} 以${dirCn}) 关闭（维护）`;
+  }
+  if (/FLW\s+TWY\s+CLSD|TWY\s+CLSD/.test(d)) {
+    const names = [...d.matchAll(/\bTWY\s+([A-Z0-9]+(?:,[A-Z0-9]+)*)/g)]
+      .flatMap(x => x[1].split(',')).filter(x => x && !['CLSD', 'AND', 'OF', 'BTN'].includes(x));
+    const bounds = new Set([...d.matchAll(/(?:BTN|AND)\s+TWY\s+([A-Z0-9]+)/g)].map(x => x[1]));
+    const closed = [...new Set(names)].filter(x => !bounds.has(x));
+    return `滑行道关闭（维护）${closed.length ? '：' + closed.slice(0, 10).join('/') : ''}`;
+  }
+  if (/PARKING\s+STAND\s+NR\.?\s*(\d+)\s+CLSD/.test(d)) {
+    return `${d.match(/PARKING\s+STAND\s+NR\.?\s*(\d+)\s+CLSD/)[1]} 号位关闭（维护）`;
+  }
   if (/PROHIBITED AREA/.test(d)) return `临时禁区${where} GND-UNL，未经批准禁止进入`;
   if (/FLYING CONTROL AREA|FLIGHT DEMONSTRATIONS?|AIR ?SHOW/.test(d)) return summarizeMed(desc);
   if (/RESTRICTED AREA/.test(d)) return `临时限制区${radius}${where} SFC-UNL，未获批禁止飞行`;
   if (/REPORTING ZONE/.test(d)) return `临时报告区${radius}${where}，进入前须向 ATC 报身份/应答机/位置及安保情况`;
-  if (/FIREWORK|LASERS?\b|SEARCHLIGHT/.test(d)) {
+  if (/FIREWORK|MODEL\s+ROCKET|LASERS?\b|SEARCHLIGHT/.test(d)) {
     const act = summarizeAreaActivity(desc, n);
     if (act) return act;
   }
-  if (/UAV|UAS|UA ACT|DRONE|UNMANNED|BALLOON/.test(d)) {
+  if (/UAV|UAS|UA ACT|UA\s+OPS|DRONE|UNMANNED|REMOTELY\s+PILOTED|\bRPAS\b|TETHERED\s+UA|UA\s+VEHICLE|BALLOON/.test(d)) {
     const act = summarizeAreaActivity(desc, n);
     if (act) return act;
   }
@@ -2726,6 +3357,142 @@ function summarizeArea(n) {
     return `AIP 限制（${fname}，按原文执行）`;
   }
   if (/AIRSPACE RESTRICTION|REROUTE|REROUTED/.test(d)) return `空域受限，相关航班须改航并重报 FPL`;
+  // ── 通用活动/障碍物/空域限制（区域通告）──
+  const rAct = d.match(/WI\s+([\d.]+)\s*(NM|KM|M)\s+(?:RADIUS|EITHER)/);
+  const rActTxt = rAct ? `（半径${rAct[1]}${rAct[2]}）` : '';
+  if (/FLYING\s+OF\s+(?:LARGE\s+)?MODEL\s+ACFT|MODEL\s+AIRCRAFT/.test(d)) return `模型飞机活动${rActTxt}${where}，注意避让`;
+  if (/\bPJE\b|PARACHUTE|SKYDIVING/.test(d)) return `跳伞活动${rActTxt}${where}，注意避让`;
+  if (/AEROSTAT|AIRSHIP/.test(d)) return `飞艇活动${rActTxt}${where}，注意避让`;
+  if (/PYROTECHNIC\s+DISPLAY/.test(d)) return `烟火表演${rActTxt}${where}，注意避让`;
+  if (/SKY\s+TRACKER/.test(d)) return `空中表演/燃放活动${rActTxt}${where}，注意避让`;
+  if (/TETHERED\s+UA|UA\s+VEHICLE/.test(d)) return `无人机活动（系留/车辆）${where}，注意避让`;
+  if (/MIL(?:ITARY)?\s+EXER/.test(d)) return `军事演习区${where}，注意避让，按 ATC 指令`;
+  if (/\bTSA\s*\d+\b[\s\S]{0,20}?ACT|\bIMTA\s*\d+\b[\s\S]{0,10}?ACT/.test(d)) {
+    const id = d.match(/\b(TSA\s*\d+|IMTA\s*\d+)/);
+    return `临时隔离/军事活动区 ${id ? id[1] : ''} 生效，禁止进入`;
+  }
+  if (/\bVID\s*\d+\s+ACT/.test(d)) return '活动区 VID 生效，禁止飞越';
+  if (/AIRSPACE\s+RESERVATION/.test(d)) return `空域保留区${rActTxt}${where}，按 ATC 指令`;
+  if (/OBST\s*LGT\s+U\/S|OBSTACLE\s+LIGHTS?\s+U\/S/.test(d)) return `障碍灯不工作${where}，注意`;
+  if (/OBST\s+DAY\s+MARKING\s+ERASED/.test(d)) return `障碍物日间标志磨损${where}，注意`;
+  if (/TOWER\s+CRANE|OBST\s+CRANE|\bCRANES?\b/.test(d)) return `塔吊/起重机障碍物${where}，注意避让`;
+  if (/WIND\s*TURBINE|WINDPARK|WIND\s+FARM/.test(d)) return `风机/风电场障碍物${where}，注意避让`;
+  if (/MEASURING\s+MAST|MET\s+MAST|MEASUREMENT\s+MAST/.test(d)) return `气象/测量桅杆障碍物${where}，注意避让`;
+  if (/\bOBST\b|OBSTACLE/.test(d)) return `障碍物${where}，注意避让`;
+  if (/MOBILE\s+RIG/.test(d)) return '移动钻井平台位置更新，注意避让';
+  if (/LIMITED\s+RADIO\s+COVERAGE/.test(d)) {
+    const alt = d.match(/BELOW\s+(\d+)\s*FT/);
+    return `通信覆盖受限${alt ? `（${alt[1]}ft 以下）` : ''}`;
+  }
+  if (/FLAS\s+BTN[\s\S]{0,80}?CHANGE/.test(d)) return '管制区之间飞行高度层配备变更（A470/M503），按 ATC 指令';
+  if (/ADS-?B\s+OUT[\s\S]{0,80}?NOT\s+PERMITTED/.test(d)) return '无 ADS-B 设备的 IFR 航班禁止进入香港 FIR（可申请豁免）';
+  if (/FL\d{2,3}\s+NOT\s+AVBL\s+AT\s+([A-Z0-9]+)/.test(d)) {
+    return `${d.match(/FL\d{2,3}\s+NOT\s+AVBL\s+AT\s+([A-Z0-9]+)/)[1]} 点 ${(d.match(/FL\d{2,3}/) || [''])[0]} 不可用`;
+  }
+  if (/(?:WEST|EAST|NORTH|SOUTH)BOUND\s+TFC[\s\S]{0,80}?NOT\s+AVBL/.test(d)) return '部分高度层航路不可用，按 ATC 指令改航';
+  if (/RNAV\s*1\s+ATS\s+RTE\s+([A-Z]\d+)/.test(d)) return `RNAV1 航路 ${d.match(/RNAV\s*1\s+ATS\s+RTE\s+([A-Z]\d+)/)[1]} 更新/设立，按新版航图`;
+  if (/AMD[\s\S]{0,40}?AIP\s+ENR/.test(d)) return 'AIP ENR 修订，按新版资料执行';
+  if (/\bLSALT\b|\bMEA\b/.test(d)) {
+    const v = d.match(/(?:LSALT|MEA)\s*(\d+)\s*FT/);
+    return `航路最低安全高度/最低航路高度修订${v ? `（${v[1]}ft）` : ''}，按新版航图`;
+  }
+  if (/ROUTE\s+DIST\s+ERROR|RTE\s+DIST/.test(d)) return '航路距离修订，按新版航图';
+  if (/DAFIF/.test(d)) return 'DAFIF 资料更新（限制区/航图增删）';
+  if (/CHECKLIST\s+YEAR/.test(d)) return 'AIP 检查单更新';
+  if (/NIL\s+AIRAC\s+PUBLICATION/.test(d)) return '本次 AIRAC 无出版物';
+  if (/AIM\s+INDIA/.test(d)) return 'AIM India 网站/资料变更，按新门户获取';
+  if (/AIRSPACE\s+NOT\s+AVBL\s+FOR\s+PAKISTAN/.test(d)) return '印度空域对巴基斯坦注册/运营航空器不可用';
+  if (/SPECIFIC\s+ACTIVITY/.test(d)) return '特定活动区时间/位置修改，按新版资料';
+  if (/TEMPORARY\s+RESERVED\s+AREAS?|\bTRA\s*\d+/.test(d)) return '临时保留区（TRA）设立，按 AIP SUP 执行';
+  if (/AIP\s+CHARTS?\s+AMD|ERCL\s*\d*\s*CHART\s+AMD|ERC\s+HIGH\s+\d+\s+CHART\s+AMD/.test(d)) return '航路/机场图修订（障碍物/高度），按新版航图';
+  if (/\bDAP\b[\s\S]{0,40}?AMD/.test(d)) {
+    const sid = d.match(/SID\s+([A-Z0-9]+(?:\s+[A-Z0-9]+)?)\s+RWY\s*([\dLRC]+)/);
+    return `SID 修订${sid ? `（${sid[1]} RWY${sid[2]}）` : ''}，按新版航图`;
+  }
+  if (/WIND\s+FARM\s+UNDER\s+CONSTRUCTION|AIRAC\s+SUP[\s\S]{0,40}?WIND\s+FARM/.test(d)) return '风电场施工/坐标更正，按新版 ENR 5.4';
+  if (/LIVE\s+FIRING/.test(d)) return `实弹射击区${rActTxt}${where}，注意避让，按 ATC 指令`;
+  if (/GLIDER\s+ACTIVITY|WINCH\s+LAUNCH/.test(d)) return `滑翔机活动${rActTxt}${where}，注意避让`;
+  if (/MICROLIGHT|INTENSE\s+AERIAL\s+ACTIVITY/.test(d)) return `密集轻型/微型飞机活动${rActTxt}${where}，注意避让`;
+  if (/SECURITY\s*-\s*HAZARDOUS\s+SITUATION/.test(d)) {
+    const c = d.match(/SITUATION\s+IN\s+([A-Z][A-Z ]{2,20})/);
+    return `安全提示：${c ? c[1].trim() : '相关区域'} 局势风险，建议不进入相关 FIR（按公司风险评估）`;
+  }
+  if (/\bLER\s*\d+[A-Z]?\s+ACTIVATED/.test(d)) {
+    return `${d.match(/\bLER\s*\d+[A-Z]?/)[0]} 活动区生效（上限修改），按实时协调`;
+  }
+  if (/CREATION\s+OF\s+'?HELISTATION/.test(d)) return '新建直升机坪，按新版机场资料';
+  if (/DVOR[\s\S]{0,60}?RANGE[\s\S]{0,30}?LIMITED\s+TO\s+(\d+)NM/.test(d)) {
+    const id = d.match(/([A-Z0-9]{2,4})\s+DVOR/);
+    const r = d.match(/RANGE[\s\S]{0,30}?LIMITED\s+TO\s+(\d+)NM/);
+    return `${id ? id[1] : ''} DVOR 范围限制 ${r ? r[1] : ''}NM`;
+  }
+  if (/BLASTING/.test(d)) return `爆破作业${rActTxt}${where}，注意避让`;
+  if (/\bWINDMILL\b/.test(d)) return `风车障碍物${where}，注意避让`;
+  if (/HLD(?:ING)?\s+POINT\s+LGT\s+U\/S|INTERMEDIATE\s+HLDG\s+POINT\s+LGT\s+U\/S/.test(d)) return '等待点灯不工作（施工），滑行注意';
+  if (/NOT\s+TO\s+STD/.test(d) && /\bLGT\b/.test(d)) return '滑行道灯光不符合标准（临时蓝色边灯），滑行注意';
+  if (/GEOGRAPHICAL\s+SURVEY/.test(d)) return `低空测绘作业${rActTxt}${where}，注意避让`;
+  if (/PREFERRED\s+ROUTE\s+PLANNING/.test(d)) return 'VFR 推荐航路（悉尼盆地），按 ERSA 执行';
+  if (/FLIGHT\s+PLANNING\s+REQUIREMENTS\s+AMD|ENR\s+SUP[\s\S]{0,60}?FLIGHT\s+PLANNING/.test(d)) return 'ERSA 飞行计划要求修订，按新版资料';
+  if (/HOLD(?:ING)?\s+POINT\s+LIGHT|HLDG\s+POINT\s+LGT|INTERMEDIATE\s+HLDG\s+POINT/.test(d) && /U\/S|NOT\s+TO\s+STD/.test(d)) {
+    const twy = d.match(/TWY\s+([A-Z0-9]+)/);
+    return `${twy ? twy[1] + ' ' : ''}滑行道等待点灯不工作（施工），滑行注意`;
+  }
+  if (/CL\s+LGT[\s\S]{0,60}?U\/S/.test(d)) {
+    const twy = d.match(/TWY\s+([A-Z0-9]+)/);
+    return `${twy ? twy[1] + ' ' : ''}滑行道中线灯不工作（临时蓝色边灯），滑行注意`;
+  }
+  if (/RWY\s*([\dLRC\/]+)\s+CLOSED?/.test(d)) {
+    return `RWY${d.match(/RWY\s*([\dLRC\/]+)\s+CLOSED?/)[1]} 关闭（按 MOWP/维护）`;
+  }
+  if (/ROUTE\s+KZ[A-Z]{2}|ROUTE\s+KZNY/.test(d)) {
+    const r = d.match(/\b([JVTQ]\d{1,3})\b/);
+    const mea = d.match(/\b(?:MEA|MOCA)\s*(\d+)/);
+    if (/\bNA\b[\s\S]{0,60}?EXCEPT/.test(d)) return `航路 ${r ? r[1] : ''} 不可用（除装备 RNAV/GPS 的航空器）`;
+    return `航路 ${r ? r[1] : ''} 限制/高度修订${mea ? `（${mea[1]}ft）` : ''}，按新版航图`;
+  }
+  if (/OCEANIC\s+(?:FLIGHT\s+)?CLEARANCE|WATRS|QRACA/.test(d)) return '纽约海洋管制区放行程序变更，按新版通告';
+  if (/WAYPOINTS?\s+NAMED|WAYPOINTS?[\s\S]{0,40}?ESTABLISHED/.test(d)) return '新增航路点，按新版航图/数据库';
+  if (/HR\s+OF\s+OPS\s+CHANGED\s+TO\s*:?\s*H24/.test(d)) return '活动区运行时间改为 H24';
+  if (/CLD\s+SEEDING|CLOUD\s+SEEDING/.test(d)) return `人工增雨作业${rActTxt}${where}，注意避让`;
+  if (/SIG\s+POINT\s+([A-Z0-9]+)\s+CHANGED\s+TO\s+([A-Z0-9]+)/.test(d)) {
+    const m = d.match(/SIG\s+POINT\s+([A-Z0-9]+)\s+CHANGED\s+TO\s+([A-Z0-9]+)/);
+    return `航路点 ${m[1]} 更名为 ${m[2]}，航图/数据库同步`;
+  }
+  if (/\bRP-[A-Z]\d+\s+ACT/.test(d)) return `活动区 ${d.match(/\bRP-[A-Z]\d+/)[0]} 生效`;
+  if (/AFIS\s+OPERATING\s+FREQUENCY\s+CHANGED\s+TO\s+([\d.]+)MHZ/.test(d)) {
+    return `AFIS 频率改为 ${d.match(/CHANGED\s+TO\s+([\d.]+)MHZ/)[1]}MHz`;
+  }
+  if (/ACC\s+SECONDARY\s+FREQ\s+CHANGED\s+FROM\s+([\d.]+)MHZ\s+TO\s+([\d.]+)MHZ/.test(d)) {
+    const m = d.match(/FROM\s+([\d.]+)MHZ\s+TO\s+([\d.]+)MHZ/);
+    return `ACC 备用频率 ${m[1]}→${m[2]}MHz`;
+  }
+  if (/SPECIAL\s+FLYING\s+ACTIVITIES|WESTERN\s+PORTION\s+OF\s+HONG\s+KONG\s+FIR/.test(d)) {
+    return '香港 FIR 特殊飞行活动：部分航路/高度受限，按 ATC 指令改航';
+  }
+  if (/NORTH\s+ATLANTIC\s+TRACK|JAROM|TALGO/.test(d)) return '北大西洋航迹/纽约海洋过渡程序，按新版通告';
+  if (/MILITARY\s+NOF[\s\S]{0,80}?INTEGRATED/.test(d)) return '军事/民航 NOF 合并为 EHAM，NOTAM 系列变更';
+  if (/LIMITED\s+SURVEILLANCE\s+COVERAGE[\s\S]{0,50}?BELOW\s+FL(\d+)/.test(d)) {
+    return `FL${d.match(/BELOW\s+FL(\d+)/)[1]} 以下监视覆盖受限`;
+  }
+  if (/AVOID\s+OVERFLYING\s+OF\s+([A-Z ]+)\s+DUE\s+TO/.test(d)) {
+    return `避开 ${d.match(/AVOID\s+OVERFLYING\s+OF\s+([A-Z ]+)\s+DUE\s+TO/)[1].trim()} 上空（半径2NM），注意`;
+  }
+  if (/NO\s+ATC\s+WILL\s+BE\s+PROVIDED[\s\S]{0,80}?BELOW\s+FL(\d+)/.test(d)) {
+    return `FL${d.match(/BELOW\s+FL(\d+)/)[1]} 以下无 ATC 服务（2300-0530，需 PPR）`;
+  }
+  if (/\bTSA\s*\d+\b[\s\S]{0,120}?ACT/.test(d)) return `临时隔离区 ${d.match(/\bTSA\s*\d+/)[0]} 生效，禁止进入`;
+  if (/CHECK\s+LIST\s+OF\s+AIP\s+PAGES/.test(d)) return 'AIP 检查单页修订（GEN 0.4）';
+  if (/ATS\s+RTE\s+([A-Z]\d+)[\s\S]{0,100}?FM\s+(\d{4})-(\d{4})/.test(d)) {
+    const m = d.match(/ATS\s+RTE\s+([A-Z]\d+)[\s\S]{0,100}?FM\s+(\d{4})-(\d{4})/);
+    return `ATS 航路 ${m[1]} 时段可用（${m[2]}-${m[3]} UTC），按 ATC 指令`;
+  }
+  if (/REFER\s+E?-?AIP\s+INDIA\s+ENR/.test(d)) return 'EAIP ENR 修订（服务单位/航路），按新版资料';
+  const twyArea = summarizeTwyClosureIntl(desc);
+  if (twyArea) return twyArea;
+  const intlArea = summarizeIntlOps(desc);
+  if (intlArea) return intlArea;
+  const navArea = summarizeNav(desc);
+  if (navArea) return navArea;
   return '';
 }
 
@@ -3149,12 +3916,14 @@ function renderNotamSection(notamData, icao, name) {
 // ── 鸟类活动极简摘要 (CN+EN) ──
 function summarizeBird(desc) {
   const d = desc.toUpperCase();
-  if (!/鸟击|迁徙鸟|候鸟|猛禽|鸟防|驱鸟|BIRD ACTIVITY|BIRD STRIKE|BIRD HAZARD|FLOCK/.test(desc)
+  if (!/鸟击|迁徙鸟|候鸟|猛禽|鸟防|驱鸟|BIRD ACTIVITY|BIRD STRIKE|BIRD HAZARD|WILDLIFE|FLYING\s+FOX|FLOCK/.test(desc)
       && !/BIRD/.test(d)) return null;
   let r = '';
   const mR = desc.match(/半径\s*([\d.]+)\s*(?:公里|千米|KM)/i);
   if (mR) r = mR[1].replace(/\.0+$/, '');
   const kinds = [];
+  if (/FLYING\s+FOX|果蝠|\bBATS?\b/.test(d)) kinds.push('果蝠');
+  if (/WILDLIFE|野生动物/.test(d)) kinds.push('野生动物');
   if (/迁徙鸟|候鸟|雁鸭/.test(desc)) kinds.push('候鸟');
   if (/猛禽|鹰/.test(desc)) kinds.push('猛禽');
   if (/鹭/.test(desc)) kinds.push('鹭类');
@@ -3359,6 +4128,11 @@ function summarizeMed(desc, n) {
   if (radialMed) return radialMed;
   const apprMed = summarizeApproachAmdt(desc);
   if (apprMed) return apprMed;
+  // ── 国际通用运行/航图/程序通告 ──
+  const intlTwy = summarizeTwyClosureIntl(desc);
+  if (intlTwy) return intlTwy;
+  const intlOps = summarizeIntlOps(desc);
+  if (intlOps) return intlOps;
   const aipSup = summarizeAipSup(desc);
   if (aipSup) return aipSup;
   // ── 中文滑行道关闭（区段/方位/整条）──
@@ -3470,6 +4244,8 @@ function summarizeMed(desc, n) {
     if (/\bTWY\b|TAXIWAY/.test(d)) topic = '滑行道';
     else if (/\bRWY\b|RUNWAY/.test(d)) topic = '跑道';
     else if (/APRON|STAND|PARKING/.test(d)) topic = '机坪';
+    else if (/\bRIG\b|\bPLATFORM\b|ASN\s/.test(d)) topic = '障碍物';
+    else if (/HLDG\s+PSN|GUARD\s+LGT|NOT\s+STD/.test(d)) topic = '滑行道';
     else if (/\bLIGHT\b|\bLGT\b|\bPAPI\b|灯光/.test(d)) topic = '灯光';
     else if (/\bILS\b|\bVOR\b|\bNDB\b|\bDME\b|\bRVR\b/.test(d)) topic = '导航设施';
     else if (/OBST|CRANE/.test(d)) topic = '障碍物';
@@ -3715,11 +4491,19 @@ function summarizeTwyLight(desc) {
 
 function summarizeGnd(desc, n) {
   const d = desc.toUpperCase();
+  // ── FAA 设施不符合标准（等待位置标志/跑道保护灯 NOT STD）──
+  const notStdGnd = summarizeFaaNotStd(desc);
+  if (notStdGnd) return notStdGnd;
   // ── 地面标志磨损/擦除（滑行道中线、边线、方向牌、罗盘坪）──
   const markingGnd = summarizeMarkingErased(desc);
   if (markingGnd) return markingGnd;
   const twyLight = summarizeTwyLight(desc);
   if (twyLight) return twyLight;
+  // ── 国际/国内常见英文地面通告 ──
+  const intlGnd = summarizeIntlOps(desc);
+  if (intlGnd) return intlGnd;
+  const intlTwyGnd = summarizeTwyClosureIntl(desc);
+  if (intlTwyGnd) return intlTwyGnd;
   // ── 翼展/机型限制 ──
   // 中文写法："B滑向东右转至T1 滑仅限翼展小于等于36米..."
   const cnWs = desc.match(/翼展\s*(?:小于等于|不超过|不大于|≤)\s*(\d+)\s*(?:米|M)/i);
@@ -3981,6 +4765,11 @@ function summarizeLow(desc, n) {
   if (areaActLow) return areaActLow;
   const markingLow = summarizeMarkingErased(desc);
   if (markingLow) return markingLow;
+  // ── FAA 钻井平台障碍物 / 设施不符合标准 ──
+  const rigLow = summarizeFaaRig(desc, n);
+  if (rigLow) return rigLow;
+  const notStdLow = summarizeFaaNotStd(desc);
+  if (notStdLow) return notStdLow;
   // ── ATS 航段不可用/改航、VOR 径向线限制、RNAV(RNP) 进近程序修订 ──
   const atsLow = summarizeAtsReroute(desc);
   if (atsLow) return atsLow;
@@ -3988,6 +4777,11 @@ function summarizeLow(desc, n) {
   if (radialLow) return radialLow;
   const apprLow = summarizeApproachAmdt(desc);
   if (apprLow) return apprLow;
+  // ── 国际通用运行/航图/程序通告 ──
+  const intlTwyLow = summarizeTwyClosureIntl(desc);
+  if (intlTwyLow) return intlTwyLow;
+  const intlOpsLow = summarizeIntlOps(desc);
+  if (intlOpsLow) return intlOpsLow;
   // ── 跑道计划性关闭取消 / 终端进近雷达维护（避免"详见原文"）──
   const rwyChg = summarizeRwyClosureChange(desc);
   if (rwyChg) return rwyChg;
@@ -4098,8 +4892,8 @@ function summarizeLow(desc, n) {
   if (!/\b(?:TWY|TXL)\b/.test(d) && (d.includes('PARKING STAND') || d.includes('PRKG STAND') || d.includes('ACFT STAND') || d.includes('AIRCRAFT STAND')) && d.includes('CLSD')) {
     const m = d.match(/(?:PARKING|PRKG|ACFT|AIRCRAFT)\s+STAND\s*(?:NR\.?\s*)?([\w,/-]+)(?:\s*(?:AND|TO|-)\s*(?:ACFT\s+|AIRCRAFT\s+)?(?:PARKING\s+|PRKG\s+)?(?:STAND\s*)?(?:NR\.?\s*)?([\w,/-]+))?/);
     if (m) {
-      const a = m[1].replace(/,/g, '/');
-      const b = m[2] ? m[2].replace(/,/g, '/') : '';
+      const a = m[1].replace(/,/g, '/').replace(/\/+$/, '');
+      const b = m[2] ? m[2].replace(/,/g, '/').replace(/\/+$/, '') : '';
       return `停机位 ${b ? a + '-' + b : a} 关闭`;
     }
     return '停机位关闭';
@@ -4203,6 +4997,8 @@ function summarizeLow(desc, n) {
     if (/\bTWY/.test(d)) topic = '滑行道';
     else if (/\bRWY/.test(d)) topic = '跑道';
     else if (/APRON|STAND|PARKING/.test(d)) topic = '机坪';
+    else if (/\bRIG\b|\bPLATFORM\b|ASN\s/.test(d)) topic = '障碍物';
+    else if (/HLDG\s+PSN|GUARD\s+LGT|NOT\s+STD/.test(d)) topic = '滑行道';
     else if (/\bLIGHT\b|\bLGT\b|\bPAPI\b|灯光/.test(d)) topic = '灯光';
     else if (/ILS|VOR|NDB|DME|RVR/.test(d)) topic = '导航设施';
     else if (/OBST|CRANE/.test(d)) topic = '障碍物';

@@ -35,6 +35,21 @@ AIRPORTS = {
     'RKSI': (37.4602, 126.4407, '首尔仁川'),
     'VHHH': (22.308, 113.9185, '香港'),
     'VMMC': (22.1496, 113.5924, '澳门'),
+    'EGLL': (51.4706, -0.4619, '伦敦希思罗'),
+    'EGKK': (51.1481, -0.1903, '伦敦盖特维克'),
+    'LEMD': (40.4936, -3.5668, '马德里巴拉哈斯'),
+    'LFPG': (49.0097, 2.5479, '巴黎戴高乐'),
+    'EDDF': (50.0379, 8.5622, '法兰克福'),
+    'OMDB': (25.2532, 55.3657, '迪拜'),
+    'YSSY': (-33.9461, 151.1772, '悉尼金斯福德'),
+    'YMML': (-37.6733, 144.8433, '墨尔本'),
+    'YPPH': (-31.9403, 115.9669, '珀斯'),
+    'KJFK': (40.6413, -73.7781, '纽约肯尼迪'),
+    'KLGA': (40.7772, -73.8726, '纽约拉瓜迪亚'),
+    'KEWR': (40.6895, -74.1745, '纽瓦克'),
+    'RPLL': (14.5086, 121.0198, '马尼拉'),
+    'EHAM': (52.3105, 4.7683, '阿姆斯特丹史基浦'),
+    'VIDP': (28.5562, 77.1, '德里英迪拉·甘地'),
     'VTBS': (13.6811, 100.7473, '曼谷素万那普'),
     'WMKK': (2.7456, 101.7099, '吉隆坡'),
     'WSSS': (1.3592, 103.9894, '新加坡樟宜'),
@@ -920,9 +935,10 @@ def classify_notam(notam, fw_start=None, fw_end=None):
     term = notam.get('term_nm')
     far_covers = notam.get('covers') or []
     near_arpt = bool(far_covers) or (term is not None and term <= DRONE_MED_NM)
-    if FIR_FIREWORK_RE.search(desc) or q5 == 'QWOLW':
+    if re.search(r'FIREWORK|MODEL\s+ROCKET|LASERS?\b|SEARCHLIGHT', desc) or q5 == 'QWOLW':
         return 'MED' if near_arpt else 'LOW'
-    if re.search(r'UNMANNED\s+(?:ACFT|AIRCRAFT)|\bUAS\b|\bUAV\b|\bDRONE\b|UA\s+ACT|BALLOON|无人机|气球', desc) \
+    if re.search(r'UNMANNED\s+(?:ACFT|AIRCRAFT)|\bUAS\b|\bUAV\b|\bDRONE\b|UA\s+ACT|UA\s+OPS|'
+                 r'REMOTELY\s+PILOTED|\bRPAS\b|BALLOON|无人机|气球', desc) \
             or q5 in {'QWULW', 'QWALW', 'QWMLW'}:
         lo = notam.get('q_lower')
         op_alt = (lo is None) or (lo <= 150)
@@ -932,8 +948,8 @@ def classify_notam(notam, fw_start=None, fw_end=None):
     if re.search(r'SEGMENT\s+[A-Z0-9]+-[A-Z0-9]+\s+OF\s+ATS\s+RTE|'
                  r'ATS\s+RTE\s+[A-Z]\d{1,3}[A-Z]?[\s\S]{0,40}?NOT\s+AVBL', desc):
         return 'MED'
-    if re.search(r'RNAV\s*\(RNP\)', desc) and re.search(r'\bRWY\s*\d', desc) and \
-       re.search(r'\bDA\s*\d+|\bHAT\s*\d+|ORIG-', desc):
+    if re.search(r'(?:VOR|ILS|LOC|RNAV|RNP|GLS)\s*(?:\([^)]*\))?\s*(?:[A-Z]\s*)?RWY\s*\d', desc) and \
+       re.search(r'\bDA\s*\d+|\bHAT\s*\d+|ORIG-|AMDT', desc):
         return 'MED'
 
     # MED: runway issues (EN)
@@ -952,7 +968,7 @@ def classify_notam(notam, fw_start=None, fw_end=None):
     if '一发失效' in desc or 'ONE ENGINE FAILURE' in desc:
         return 'MED'
     # MED: bird activity / bird strike risk (CN+EN)
-    if re.search(r'鸟击|迁徙鸟|候鸟|猛禽|鸟防|驱鸟|BIRD ACTIVITY|BIRD STRIKE|BIRD HAZARD|FLOCK', desc) and '无鸟' not in desc:
+    if re.search(r'鸟击|迁徙鸟|候鸟|猛禽|鸟防|驱鸟|BIRD ACTIVITY|BIRD STRIKE|BIRD HAZARD|WILDLIFE|FLYING\s+FOX|FLOCK', desc) and '无鸟' not in desc:
         return 'MED'
     # MED: obstacle impacts flight performance / procedures (CN)
     if re.search(r'影响\s*RWY\s*\d+[RL]?.*(?:性能|程序|起飞|一发)', desc):
@@ -985,6 +1001,10 @@ def classify_notam(notam, fw_start=None, fw_end=None):
         return 'MED'
     # ── 灯光类通告：跑道灯光/助航设施不可用 → MED；滑行道灯光关闭 → GND CHECK（非关闭类）──
     # 注意：障碍灯（OBST LGT）不在此处理，仍归 LOW
+    # GND CHECK: 设施不符合标准（等待位置标志/中线灯/保护灯 NOT STD / NOT TO STD）
+    if re.search(r'\bNOT\s+(?:TO\s+)?STD(?:ANDARD)?\b', desc) and \
+       re.search(r'HLDG|HOLDING|GUARD\s+LGT|SIGN|MARKING|\bLGT\b', desc):
+        return 'GND CHECK'
     # MED: PAPI/VASI 目视进近坡度指示器不可用（属进近灯光，无需写跑道号也应 MED）
     if re.search(r'\b(?:PAPI|APAPI|VASI)\b', desc) and re.search(
             r'U/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|NOT AVBL|NOT AVAILABLE|不工作|不可用|停用', desc):
@@ -1006,6 +1026,8 @@ def classify_notam(notam, fw_start=None, fw_end=None):
     # MED: list-style taxiway/taxilane closures
     # (EN: "TWY CLSD DUE TO WIP DETAIL AS FLW: -TWY K BTN TWY D AND TWY J4 -TWY J3")
     if re.search(r'\b(?:TWY|TXL)\s+CLSD\b', desc):
+        return 'MED'
+    if re.search(r'(?:SECN|SECTION)\s+OF\s+(?:TXL|TWY)[\s\S]{0,100}?\bCLSD\b', desc):
         return 'MED'
     # MED: partial taxiway closure (EN: "THE PARTIAL CLOSURE OF TWY C AND TWY K")
     if re.search(r'(?:PARTIAL\s+)?CLOSURE OF TWY', desc):
@@ -1034,12 +1056,46 @@ def classify_notam(notam, fw_start=None, fw_end=None):
         return 'MED'
     # GND CHECK: 翼展/机型限制（非关闭类，不论阈值大小，含仅超大型机受限）
     if re.search(r'WING\s*SPAN', desc) and re.search(r'\d{1,2}\s*M', desc) and \
-       re.search(r'MAX(?:IMUM)?|UP TO|NOT MORE THAN|LESS THAN|ONLY|不得|限制', desc):
+       re.search(r'MAX(?:IMUM)?|UP TO|NOT MORE THAN|LESS THAN|ONLY|LIMITATION|不得|限制', desc):
         return 'GND CHECK'
 
     # GND CHECK: 地面标志磨损/擦除（滑行道中线、边线、方向牌、罗盘坪）
-    if re.search(r'MARKING|\bMARK\b|DIRECTION\s+SIGN|标志', desc) and \
-       re.search(r'ERASED|FADED|OBSCURED|WORN|磨损|模糊|不清晰|脱落', desc):
+    if re.search(r'MARKING|\bMARK\b|SIGN|标志', desc) and \
+       re.search(r'ERASED|FADED|OBSCURED|WORN|MISSING|磨损|模糊|不清晰|脱落|缺失', desc):
+        return 'GND CHECK'
+
+    # ── 国内常见英文通告 ──
+    if re.search(r'HUD\s+SPECIAL\s+CAT[\s\S]{0,50}\bU/S\b|\bRWSL\b[\s\S]{0,30}U/S', desc):
+        return 'MED'
+    if re.search(r'RWY\s*[\dLRC/]+\s+(?:MM|OM|IM)\s+U/S', desc):
+        return 'MED'
+    if re.search(r'INSTRUMENT\s+APPROACH\s+PROCEDURE\s+(?:NOT\s+AUTHORIZED|CHANGED)', desc):
+        return 'MED'
+    if re.search(r'RESTRICTION\s+AREA[\s\S]{0,80}?ACTIVE', desc):
+        return 'MED'
+    if re.search(r'SNOWTAM', desc):
+        return 'GND CHECK'
+    if re.search(r'ADD\s+NEW\s+GROUND\s+MA[RK]+INGS?|NEWLY-?CONSTRUCTED\s+TWYS?[\s\S]{0,80}?NOT\s+PUT\s+INTO\s+USE|ADD\s+NEW\s+LGTS\s+ON\s+RAPID\s+EXIT', desc):
+        return 'GND CHECK'
+    if re.search(r'FORBIDDEN\s+ENTER/EXIT\s+PARKING\s+STAND|PRKG\s+STAND[\s\S]{0,80}?WITHDRAWN|ENTER\s+OR\s+EXIT\s+FOR\s+PARKING\s+STAND|EXIT\s+FOR\s+PRKG\s+STAND', desc):
+        return 'GND CHECK'
+    if re.search(r'APRON\s+AND\s+TWY\s+SURFACE\s+WET\s+AND\s+SLIPPERY', desc):
+        return 'GND CHECK'
+
+    # ── 欧洲/亚洲机场补充 ──
+    if re.search(r'ILS\s+RWY\s*[\dLRC]+\s+DOWNGRADED', desc):
+        return 'MED'
+    if re.search(r'(?:ILS|LOC)[\s\S]{0,60}?PROCEDURE\s+WITHDRAWN|'
+                 r'ILS\s+OR\s+LOC[\s\S]{0,40}?WITHDRAWN', desc):
+        return 'MED'
+    if re.search(r'(?:RWY|RUNWAY)\s*[\dLRC/]+\s+NOT\s+AVBL\s+FOR\s+OPS', desc):
+        return 'MED'
+    if re.search(r'(?:TWY|TXL)[\s\S]{0,60}?NOT\s+AVBL\s+FOR\s+OPS|'
+                 r'PORTION\s+OF\s+TWY[\s\S]{0,80}?NOT\s+AVBL|LINK\s+NOT\s+AVBL', desc):
+        return 'MED'
+    if re.search(r'SPOT\s+[\d,\s]+\s+(?:CLSD|RELOCATED)|COMPASS\s+AREA\s+CLSD|'
+                 r'APN-FLOOD-LGT[\s\S]{0,40}?U/S|GROOVING[\s\S]{0,40}?ERASED|'
+                 r'TWY[\s\S]{0,80}?DOWNGRADED|TURN\s+FROM\s+TWY[\s\S]{0,160}?PROHIBITED', desc):
         return 'GND CHECK'
 
     # MED: performance/procedure affecting obstacles with SPECIFIC impact
@@ -1115,8 +1171,8 @@ def classify_notam_list(notams, fw_start=None, fw_end=None):
 FIR_ALERT_RE = re.compile(r'PROHIBITED AREA|RESTRICTED AREA|NO-FLY|FORBIDDEN TO FLY|'
                           r'AIR DEFENCE IDENTIFICATION|ADIZ|限制区|禁飞|防空识别', re.I)
 FIR_REPORT_RE = re.compile(r'REPORTING ZONE|SECURITY|SHALL REPORT|报告区|安保', re.I)
-FIR_UAV_RE = re.compile(r'\bUAV\b|\bUAS\b|UA ACT|DRONE|UNMANNED|BALLOON|无人机|气球', re.I)
-FIR_FIREWORK_RE = re.compile(r'FIREWORK|LASERS?\b|SEARCHLIGHT|烟花|激光|探照灯', re.I)
+FIR_UAV_RE = re.compile(r'\bUAV\b|\bUAS\b|UA ACT|UA OPS|DRONE|UNMANNED|REMOTELY\s+PILOTED|\bRPAS\b|MULTI-?ROTOR|BALLOON|无人机|气球', re.I)
+FIR_FIREWORK_RE = re.compile(r'FIREWORK|MODEL\s+ROCKET|LASERS?\b|SEARCHLIGHT|烟花|激光|探照灯', re.I)
 FIR_REROUTE_RE = re.compile(r'AIRSPACE RESTRICTION|REROUTE|REROUTED|改航', re.I)
 
 def aip_fir_route_relevance(desc, dep='', arr=''):
@@ -1168,14 +1224,20 @@ def fir_notam_level(n, dep='', arr=''):
     if FIR_REPORT_RE.search(desc) or q == 'QRDCA':
         return 'MED'
     if FIR_UAV_RE.search(desc) or q in {'QWULW', 'QWALW', 'QWMLW'}:
-        # 无人机/气球活动区：只在起降场周边（≤DRONE_MED_NM）或覆盖起降场、
-        # 且高度涉及运行高度时才 MED；远离机场的一律 LOW，避免条条都 MED
-        return 'MED' if (terminal and op_alt) else 'LOW'
+        # 无人机/气球活动区：在起降场周边（≤DRONE_MED_NM）或覆盖起降场即 MED；
+        # 高度未报也按 MED，因为起降场附近的无人机对进近有实际威胁
+        return 'MED' if terminal else 'LOW'
     if FIR_FIREWORK_RE.search(desc) or q == 'QWOLW':
         # 烟花/激光/探照灯：同样只在起降场周边且高度涉及运行高度时 MED
         return 'MED' if (terminal and op_alt) else 'LOW'
     if q == 'QARCH' or FIR_REROUTE_RE.search(desc):
         return 'MED'
+    # ATS 航段按高度关闭：影响航路可用性，需改航
+    if re.search(r'(?:FLW\s+)?SEGMENT[\s\S]{0,30}OF\s+ATS\s+RTE[\s\S]{0,20}CLSD', desc):
+        return 'MED'
+    # 实弹射击/爆破/军事演习：起降场周边 30NM 内 MED
+    if re.search(r'LIVE\s+FIRING|BLASTING|MIL(?:ITARY)?\s+EXER', desc):
+        return 'MED' if terminal else 'LOW'
     # AIP 航路/FPL 限制：先按出港地、目的地和流量方向判断适用性。
     if re.search(r'AIP\s+RESTRICTION', desc) and re.search(r'FLT\s+PLANNING|FLIGHT\s+PLAN|\bFPL\b', desc):
         return 'MED' if aip_fir_route_relevance(desc, dep, arr) else 'LOW'
@@ -1860,8 +1922,10 @@ _AREA_HEIGHT_RE = re.compile(
     r'([\d,]+(?:\.\d+)?)\s*(M|FT|KM)\b\s*\(?\s*(AGL|AMSL)?\s*\)?', re.I)
 # 高度只对活动区/障碍物类通告解析，避免把翼展 "UP TO 65M" 误当高度
 _AREA_HEIGHT_SUBJECT_RE = re.compile(
-    r'FIREWORK|LASER|SEARCHLIGHT|UNMANNED|\bUAV\b|\bUAS\b|\bDRONE\b|BALLOON|'
+    r'FIREWORK|MODEL\s+ROCKET|LASER|SEARCHLIGHT|UNMANNED|\bUAV\b|\bUAS\b|\bDRONE\b|'
+    r'UA\s+OPS|REMOTELY\s+PILOTED|\bRPAS\b|BALLOON|'
     r'OBSTACLE|\bOBST\b|CRANE|WIND\s+TURBINE|无人机|烟花|障碍物|塔吊', re.I)
+_AREA_BRG_RE = re.compile(r'BRG\s+(\d{3})\s+MAG\s+([\d.]+)\s*(NM|M)?\s+FM\s+ARP', re.I)
 
 
 def _area_center(desc):
@@ -1877,6 +1941,12 @@ def _area_center(desc):
         lat = int(m.group(2)) + int(m.group(3)) / 60.0 + float(m.group(4)) / 3600.0
         lon = int(m.group(6)) + int(m.group(7)) / 60.0 + float(m.group(8)) / 3600.0
         return (-lat if m.group(1) == 'S' else lat), (-lon if m.group(5) == 'W' else lon)
+    # 度分格式：3354S 15115E（澳洲 UA OPS 常见）
+    m = re.search(r'\b(\d{2})(\d{2})([NS])\s*(\d{3})(\d{2})([EW])\b', d)
+    if m:
+        lat = int(m.group(1)) + int(m.group(2)) / 60.0
+        lon = int(m.group(4)) + int(m.group(5)) / 60.0
+        return (-lat if m.group(3) == 'S' else lat), (-lon if m.group(6) == 'W' else lon)
     return None, None
 
 
@@ -1921,6 +1991,11 @@ def apply_area_geometry(n):
     if h_m is not None:
         n['height_m'] = round(h_m)
         n['height_txt'] = h_txt
+    mb = _AREA_BRG_RE.search(desc)
+    if mb:
+        v = float(mb.group(2))
+        n['area_brg'] = int(mb.group(1))
+        n['area_brg_nm'] = round(v / 1852.0 if (mb.group(3) or '').upper() == 'M' else v, 1)
     return n
 
 
@@ -1960,7 +2035,12 @@ def decorate_airport_area(items, icao):
         nn['covers'] = []
         for _k in ('term_nm', 'term_brg', 'term_dir'):
             nn.pop(_k, None)
-        if ap and nn.get('lat') is not None:
+        if nn.get('radius_nm') and re.search(r'RADIUS\s+OF\s+ARP|CENT(?:ER|RE)\s+(?:AT|ON)\s+ARP', nn.get('desc') or '', re.I):
+            nn['term_nm'] = 0.0
+            nn['term_brg'] = 0
+            nn['term_dir'] = ''
+            nn['covers'] = [icao]
+        elif ap and nn.get('lat') is not None:
             nm = dist_to_route_nm((nn['lat'], nn['lon']), ap, ap)
             nn['term_nm'] = round(nm, 1)
             b = bearing_deg(ap[0], ap[1], nn['lat'], nn['lon'])
@@ -1968,6 +2048,10 @@ def decorate_airport_area(items, icao):
             nn['term_dir'] = compass_dir(b)
             r_nm = nn.get('radius_nm')
             nn['covers'] = [icao] if (r_nm and nm <= r_nm) else []
+        elif nn.get('area_brg') is not None:
+            nn['term_nm'] = nn.get('area_brg_nm')
+            nn['term_brg'] = nn['area_brg']
+            nn['term_dir'] = compass_dir(nn['area_brg'])
         out.append(nn)
     return out
 
@@ -2418,7 +2502,11 @@ AGENT_SYSTEM_PROMPT = """你是航空运行方向的 WX / TAF / NOTAM 判读智�
   · 地面标志磨损：TWY CL MARKING … PARTLY ERASED / SIDE STRIPE MARKING … ERASED / DIRECTION SIGN … ERASED →「地面标志磨损（N2、F/T 滑行道中线）」，不要写「滑行道通告，详见原文」。
   · ATS 航段不可用/改航：SEGMENT X-Y OF ATS RTE G586 NOT AVBL … ADJUSTED TO ATS RTE V147,V148 →「G586 航段 X-Y 不可用，改经 V147/V148，按 ATC 指令」；不得写成「灯光通告」。
   · VOR 径向线限制：EHF VOR R-126 UNUSABLE BEYOND 40 NM →「EHF VOR R-126 40NM 以外不可用」；能识别航路时带航路名。
+  · 国内常见：LID 着陆信息数据链试运行、HUD SPECIAL CAT I/II U/S、RWSL U/S、MM/OM/IM U/S、SNOWTAM（摩擦系数）、RESTRICTION AREA ACTIVE、PUSHBACK AND STARTUP、FOLLOW-ME VEHICLE、停车位 WITHDRAWN/FORBIDDEN ENTER/EXIT、ADD NEW GROUND MARKINGS、新建滑行道未启用、起飞自动脱波等，均须译成对应中文，不得只写「详见原文」。
   · RNAV(RNP) 进近程序修订：RNAV (RNP) Z RWY 25R … DA 484/HAT 380 ALL CATS →「RWY25R RNAV(RNP) Z 进近程序修订（DA 484ft/HAT 380ft）」，不得只写「跑道通告，详见原文」。
+  · FAA 障碍物/钻井平台：RIG (ASN …) 373722N1222344W (1.0NM WNW SFO) 160FT (150FT AGL) FLAGGED AND LGTD →「钻井平台障碍物（本场西北偏西1.0NM，高160ft/150ft AGL，已设标志和灯光）」，不得写成「灯光通告」。
+  · FAA 设施不符合标准：TWY N HLDG PSN SIGN BTN RWY 10R/28L AND TWY F NOT STD →「N 滑行道等待位置标志（RWY10R/28L 与 F 之间）不符合标准」；TWY N IN PAVEMENT RWY GUARD LGT … NOT STD →「N 滑行道嵌入式跑道保护灯（…）不符合标准」。
+  · 国际通用：UA OPS / RPAS / REMOTELY PILOTED → 无人机活动（半径）；WILDLIFE / FLYING FOX → 野生动物/果蝠活动；APN CHART / AD CHART / DAP AMD → 机坪图/机场图/程序修订；LVP/TCAS、LAHSO、A-CDM、RETIL、STOP BAR、POTHOLE、FOLLOW THE GREENS、GLD、SECN OF TXL…CLSD、NOT TO STD 等按对应中文术语精简，不得只写「详见原文」。
   · 障碍灯失效：OBST LGT U/S →「障碍灯不工作（建筑/烟囱/输电塔）」，不得写成「临时障碍物」。
   · 机位设备：VISUAL-DOCKING-GUIDANCE-SYSTEM U/S →「VDGS 不可用」；涉及 TSAT →「TSAT 显示不可用（VDGS 故障）」。
   · 程序修订：ILS/LOC ... AMDT xx →「RWYxx 进近程序修订（AMDT xx）」；FAA 的 xxx DEPARTURE ... TRANSITION NA →「xxx 离场程序修订（过渡仅限 RNAV/GPS）」。
@@ -2967,19 +3055,23 @@ def _enforce_level_rules(desc, lvl, notam=None):
     # 活动区（烟花/无人机）按到本场距离兜底：近距离不得判低
     term = (notam or {}).get('term_nm')
     if term is not None and term <= 30:
-        if re.search(r'FIREWORK|LASERS?\b|SEARCHLIGHT', d, re.I) or \
-           re.search(r'UNMANNED\s+(?:ACFT|AIRCRAFT)|\bUAS\b|\bUAV\b|\bDRONE\b', d, re.I):
+        if re.search(r'FIREWORK|MODEL\s+ROCKET|LASERS?\b|SEARCHLIGHT', d, re.I) or \
+           re.search(r'UNMANNED\s+(?:ACFT|AIRCRAFT)|\bUAS\b|\bUAV\b|\bDRONE\b|UA\s+OPS|REMOTELY\s+PILOTED|\bRPAS\b', d, re.I):
             return 'MED' if lvl in ('LOW', 'GND CHECK') else lvl
     # 地面标志磨损/擦除属地面滑行注意项
-    if re.search(r'MARKING|\bMARK\b|DIRECTION\s+SIGN', d, re.I) and \
-       re.search(r'ERASED|FADED|OBSCURED|WORN', d, re.I) and lvl == 'LOW':
+    if re.search(r'MARKING|\bMARK\b|SIGN', d, re.I) and \
+       re.search(r'ERASED|FADED|OBSCURED|WORN|MISSING', d, re.I) and lvl == 'LOW':
+        return 'GND CHECK'
+    # FAA 设施不符合标准（等待位置标志/跑道保护灯 NOT STD）
+    if re.search(r'\bNOT\s+(?:TO\s+)?STD(?:ANDARD)?\b', d, re.I) and \
+       re.search(r'HLDG|HOLDING|GUARD\s+LGT|SIGN|MARKING|\bLGT\b', d, re.I) and lvl == 'LOW':
         return 'GND CHECK'
     # ATS 航段不可用/改航、RNAV(RNP) 进近程序修订不得判低
     if re.search(r'SEGMENT\s+[A-Z0-9]+-[A-Z0-9]+\s+OF\s+ATS\s+RTE|'
                  r'ATS\s+RTE\s+[A-Z]\d{1,3}[A-Z]?[\s\S]{0,40}?NOT\s+AVBL', d, re.I) and lvl in ('LOW', 'GND CHECK'):
         return 'MED'
-    if re.search(r'RNAV\s*\(RNP\)', d, re.I) and re.search(r'\bRWY\s*\d', d, re.I) and \
-       re.search(r'\bDA\s*\d+|\bHAT\s*\d+|ORIG-', d, re.I) and lvl in ('LOW', 'GND CHECK'):
+    if re.search(r'(?:VOR|ILS|LOC|RNAV|RNP|GLS)\s*(?:\([^)]*\))?\s*(?:[A-Z]\s*)?RWY\s*\d', d, re.I) and \
+       re.search(r'\bDA\s*\d+|\bHAT\s*\d+|ORIG-|AMDT', d, re.I) and lvl in ('LOW', 'GND CHECK'):
         return 'MED'
     light_off = bool(re.search(r'\bLGT\b|\bLIGHTS?\b|LIGHTING|灯', d, re.I)
                      and re.search(r'CLSD|CLOSED|U/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|不工作|关闭|停用|不可用', d, re.I)
@@ -3008,6 +3100,21 @@ def _enforce_level_rules(desc, lvl, notam=None):
             return 'MED'
         if lvl == 'LOW':
             return 'MED'
+    # 国内常见英文通告：HUD/RWSL/指点标/进近程序/限制区不得判低
+    if re.search(r'HUD\s+SPECIAL\s+CAT[\s\S]{0,50}\bU/S\b|\bRWSL\b[\s\S]{0,30}U/S|'
+                 r'RWY\s*[\dLRC/]+\s+(?:MM|OM|IM)\s+U/S|'
+                 r'INSTRUMENT\s+APPROACH\s+PROCEDURE\s+(?:NOT\s+AUTHORIZED|CHANGED)',
+                 d, re.I) and lvl in ('LOW', 'GND CHECK'):
+        return 'MED'
+    if re.search(r'RESTRICTION\s+AREA[\s\S]{0,80}?ACTIVE', d, re.I) and lvl in ('LOW', 'GND CHECK'):
+        return 'MED'
+    if re.search(r'SNOWTAM|ADD\s+NEW\s+GROUND\s+MA[RK]+INGS?|'
+                 r'NEWLY-?CONSTRUCTED\s+TWYS?[\s\S]{0,80}?NOT\s+PUT\s+INTO\s+USE|'
+                 r'ADD\s+NEW\s+LGTS\s+ON\s+RAPID\s+EXIT|'
+                 r'FORBIDDEN\s+ENTER/EXIT\s+PARKING\s+STAND|PRKG\s+STAND[\s\S]{0,80}?WITHDRAWN|'
+                 r'ENTER\s+OR\s+EXIT\s+FOR\s+PARKING\s+STAND|EXIT\s+FOR\s+PRKG\s+STAND|'
+                 r'APRON\s+AND\s+TWY\s+SURFACE\s+WET\s+AND\s+SLIPPERY', d, re.I) and lvl == 'LOW':
+        return 'GND CHECK'
     return lvl
 
 def apply_ai_judgments(brief, judgments):
@@ -3112,6 +3219,9 @@ def _low_fallback_summary(desc):
         if extra:
             bits.append(extra)
         return '无人机活动' + (f'（{"，".join(bits)}）' if bits else '')
+    if re.search(r'\bRIG\b|\bPLATFORM\b', d) and re.search(r'FLAGGED|\bLGTD\b|LIGHTED', d):
+        hm = re.search(r'(\d+)\s*FT\s*\(\s*(\d+)\s*FT\s+AGL', d)
+        return '钻井平台障碍物' + (f'（高{hm.group(1)}ft/{hm.group(2)}ft AGL，已设标志和灯光）' if hm else '')
     if re.search(r'RWY\s+INCURSION\s+WARNING', d):
         return '跑道侵入警告系统暂停（维护）'
     if 'VISUAL-DOCKING-GUIDANCE-SYSTEM' in d:
