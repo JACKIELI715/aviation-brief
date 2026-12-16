@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-15-41">
+<meta name="app-build" content="2026-12-16-43">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -2674,13 +2674,13 @@ function renderResult(data) {
 
   // 区域(FIR)通告：起降场所属 FIR 的航路/空域通告（仅列 MED 及以上）
   for (const fd of (data.fir_notams || [])) {
-    for (const n of (fd.high || []).concat(fd.med || [])) {
+    for (const n of (fd.high || []).concat(fd.med || [], fd.gnd_check || [], fd.check_time || [], fd.low || [])) {
       const s = summarizeArea(n);
       if (s) n.ai_summary = s;
     }
     const shown = (fd.high || []).length + (fd.med || []).length
                 + (fd.gnd_check || []).length + (fd.check_time || []).length;
-    if (shown) {
+    if (shown || (fd.low || []).length) {
       html += renderNotamSection(fd, '区域 ' + fd.fir, 'FIR');
     } else {
       html += `<div class="section">
@@ -2827,7 +2827,18 @@ function renderNotamSection(notamData, icao, name) {
   for (const n of (notamData.med || [])) h += notamRow(n, 'MED', summarizeMed);
   for (const n of (notamData.check_time || [])) h += notamRow(n, 'CHECK TIME', summarizeGnd);
   for (const n of (notamData.gnd_check || [])) h += notamRow(n, 'GND CHECK', summarizeGnd);
-  for (const n of (notamData.low || [])) h += notamRow(n, 'LOW', summarizeLow);
+  // 区域(FIR)低影响项默认折叠，可展开查看摘要与原文；机场低影响项仍直接列出
+  const isFir = /^区域\s/.test(icao);
+  const lowItems = notamData.low || [];
+  if (isFir) {
+    if (lowItems.length) {
+      h += `<details class="fold-sec"><summary>低影响区域通告 · 未列入风险摘要 <span class="count">${lowItems.length}条</span>（点击展开查看原文）</summary>`;
+      for (const n of lowItems) h += notamRow(n, 'LOW', summarizeLow);
+      h += `</details>`;
+    }
+  } else {
+    for (const n of lowItems) h += notamRow(n, 'LOW', summarizeLow);
+  }
   // ── 时间无关通告: 不在本次航班时段(起飞前1h~落地后3h)内生效 → 默认折叠 ──
   const folded = notamData.folded || [];
   if (folded.length) {

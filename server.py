@@ -539,7 +539,11 @@ def taf_target_in_group(valid_str, group_str, target_utc_h, target_utc_m, date_s
                 if t_start < g_start:
                     t_start += 31 * 1440
                     t_end += 31 * 1440
-            return g_start <= t_end and g_end >= t_start
+            if before_h == 0 and after_h == 0:
+                return g_start <= t <= g_end
+            # 影响窗口用开区间：变化组恰好在"目标+3h"边界开始时不算影响
+            # （TAF 变化组只有小时精度，边界相接会被误判成落地时段有雷雨）
+            return g_start < t_end and g_end > t_start
         return False
     except:
         return False
@@ -1865,16 +1869,18 @@ def collect_fir_notams(dep_nd, arr_nd, dep, arr, dep_win, arr_win):
         merged = 0
         if len(uav) > 2:
             uav.sort(key=lambda x: (x.get('term_nm') is None, x.get('term_nm') or 999))
-            drop = {id(x) for x in uav[2:]}
+            rest = uav[2:]
+            drop = {id(x) for x in rest}
             nd['med'] = [n for n in nd['med'] if id(n) not in drop]
-            merged = len(drop)
-        nd['low'] = []          # 低影响不列，避免刷屏
+            # 合并的无人机区不再丢弃，转入低影响折叠列表，机组可展开查看
+            nd.setdefault('low', []).extend(rest)
+            merged = len(rest)
         shown = sum(len(nd.get(k) or []) for k in ('high', 'med', 'gnd_check', 'check_time'))
-        nd['hidden_low'] = len(active) - shown
+        nd['hidden_low'] = len(nd.get('low') or [])
         nd['source_warning'] = (f'区域通告（{fir}）：按 {FIR_ROUTE_NM}NM 航段范围筛选，'
                                 f'只列限制区/报告区/空域限制等，导航台与一般航路通告计为低影响'
-                                f'（{nd["hidden_low"]} 条未显示'
-                                + (f'，其中无人机活动区同类合并 {merged} 处' if merged else '') + '）')
+                                f'（低影响 {nd["hidden_low"]} 条已折叠，可展开查看'
+                                + (f'；含无人机活动区 {merged} 处' if merged else '') + '）')
         out.append(nd)
     return out
 
@@ -2156,14 +2162,13 @@ def build_brief(params):
             decorate_fir_geometry(lst, dep, arr)
             nd = classify_fir_notams(lst, dep_win[0], arr_win[1], dep, arr)
             nd['fir'] = code
-            nd['low'] = []
             shown = sum(len(nd.get(k) or []) for k in ('high', 'med', 'gnd_check', 'check_time'))
-            nd['hidden_low'] = len(nd.get('active') or []) - shown
+            nd['hidden_low'] = len(nd.get('low') or [])
             # 只保留有需要关注条目的区域，避免整份 PIB 的十个情报区全铺开
             if shown == 0:
                 continue
             nd['source_warning'] = (f'区域通告（{code}，起降场所属情报区）：来自粘贴内容'
-                                    f'（{len(lst)}条），未在线获取')
+                                    f'（{len(lst)}条），未在线获取；低影响 {nd["hidden_low"]} 条已折叠')
             fds.append(nd)
         result['fir_notams'] = fds
     elif _manual_firs_present:
@@ -2270,7 +2275,7 @@ AGENT_SYSTEM_PROMPT = """你是航空运行方向的 WX / TAF / NOTAM 判读智�
 - 不得直接输出英文原文充当摘要，也不得只写「VOR/DME 不工作」这类丢失设施信息的表述。
 
 【TAF / WX】
-- 天气影响窗口：目标时刻前 2 小时 ~ 后 3 小时（起飞对照 DEP、落地对照 ARR）；变化组落入该窗口即视为有影响（界面自动加粗），无需在文字里说明「前2h/后3h」或「是否在时段」。
+- 天气影响窗口：目标时刻前 2 小时 ~ 后 3 小时（起飞对照 DEP、落地对照 ARR）；变化组覆盖目标时刻才可写「落地/起飞时段」；只落在前后窗口、不覆盖目标时刻的，必须写「落地后（或起飞前）…出现」，**不得写成「落地时段」**；窗口外的变化组一律不得写入结论。
 - taf_note 格式：逐机场写成「ICAO 起飞/落地 + 实际风、能见度、云（取自 TAF 原文，不要写 BASE 字样）」；有变化组则直接附原文，不加括号说明，例：
   「WMKK 落地 VRB03KT 9999 FEW018，PROB40 TEMPO 3107/3111 雷雨；ZGGG 起飞 14003MPS 8000 SCT040。」
 - 若某机场 TAF 不覆盖目标时刻，直接写「不覆盖起飞/落地时刻」，不要编造天气。
@@ -2887,9 +2892,9 @@ def apply_ai_judgments(brief, judgments):
         fd['med'] = buckets['MED']
         fd['gnd_check'] = buckets['GND CHECK']
         fd['check_time'] = buckets['CHECK TIME']
-        fd['low'] = []
+        fd['low'] = buckets['LOW']
         shown = sum(len(buckets[k]) for k in ('HIGH', 'MED', 'GND CHECK', 'CHECK TIME'))
-        fd['hidden_low'] = max(0, len(active) - shown)
+        fd['hidden_low'] = len(buckets['LOW'])
 
 def _low_fallback_summary(desc):
     """无 AI 摘要时的 LOW 兜底分类（仅覆盖常见且易误判的类别）。"""
@@ -3075,7 +3080,9 @@ def agent_brief(params):
         for _g in _all:
             if _g not in _rel:
                 _tokens.update(re.findall(r'\d{4}/\d{4}', _g))
-        _ti[_icao] = {'zero': len(_rel) == 0, 'tokens': _tokens}
+        _ti[_icao] = {'zero': len(_rel) == 0, 'tokens': _tokens,
+                      'notarget': len(_t.get('target_groups') or []) == 0,
+                      'impact': len(_t.get('impact_groups') or []) > 0}
 
     def _bad_face(s):
         if brief.get('dep_wx') and brief.get('arr_wx') and any(w in s for w in _WX_MISSING_WORDS) and re.search(r'WX|天气|实况', s):
@@ -3085,6 +3092,10 @@ def agent_brief(params):
                 return True
             if _x['zero'] and _icao in s and re.search(r'TEMPO|PROB\d|雷雨|TSRA|CB', s, re.I):
                 return True
+            # 变化组不覆盖目标时刻（只在前后窗口内），不得写成"落地/起飞时段"
+            if _x['notarget'] and _x['impact'] and _icao in s \
+               and re.search(r'(落地|起飞)时段', s) and re.search(r'TEMPO|PROB\d|雷雨|TSRA|CB', s, re.I):
+                return True
         return False
 
     fs = concl.get('factors')
@@ -3093,10 +3104,73 @@ def agent_brief(params):
     hl = concl.get('headline')
     if isinstance(hl, str) and hl:
         kept = [c for c in re.split(r'[；;]', hl) if c.strip() and not _bad_face(c)]
-        concl['headline'] = '；'.join(kept) if kept else '无显著天气影响'
+        if kept:
+            concl['headline'] = '；'.join(kept)
+        else:
+            # 天气句被剔除后，用已保留的其它风险项兜底，避免只剩"无显著天气影响"
+            _alt = [str(f) for f in (concl.get('factors') or []) if not _bad_face(str(f))][:2]
+            concl['headline'] = '；'.join(_alt) if _alt else '无显著天气影响'
     acts = concl.get('actions')
     if isinstance(acts, list):
         concl['actions'] = [a for a in acts if not _bad_face(str(a))]
+
+    # AI 的 WX 要点同样做时间一致性过滤；全部被剔除时用规则重建（避免把窗口外 TEMPO 写成"落地时段"）
+    def _rule_wx_note():
+        outs = []
+        pairs = (('dep_taf', brief.get('dep'), '起飞', 'dep_wx'),
+                 ('taf', brief.get('arr'), '落地', 'arr_wx'))
+        for _key, _icao, _phase, _wkey in pairs:
+            _t = brief.get(_key) or {}
+            if _t and _t.get('covers'):
+                _base = str(_t.get('base') or '').strip()
+                _tg = _t.get('target_groups') or []
+                _ig = _t.get('impact_groups') or []
+                if _tg:
+                    outs.append(f"{_icao} {_phase}：覆盖时刻 " + '、'.join(str(g)[:60] for g in _tg))
+                elif _ig:
+                    outs.append(f"{_icao} {_phase}：变化组在影响窗口内但不覆盖{_phase}时刻（"
+                                + '、'.join(str(g)[:60] for g in _ig) + '）')
+                else:
+                    outs.append(f"{_icao} {_phase}：无 TEMPO/PROB 影响（基报 {_base[:60] or '缺失'}）")
+            else:
+                _w = brief.get(_wkey) or {}
+                if _w and not _w.get('error'):
+                    _b = []
+                    _vis = _w.get('vis') if _w.get('vis') is not None else _w.get('vis_1')
+                    _wname = _w.get('wx_name') or _w.get('wx_name_1')
+                    if _vis:
+                        _b.append(f"能见度{_vis}m")
+                    if _wname:
+                        _b.append(str(_wname))
+                    if _w.get('pop') is not None:
+                        _b.append(f"降水概率{_w['pop']}%")
+                    outs.append(f"{_icao} {_phase}（WX）：" + ('、'.join(_b) or '无显著天气'))
+        return '；'.join(outs) + ('。' if outs else '')
+    _wn = str(ai.get('wx_note') or '')
+    _clauses = [c for c in re.split(r'[；;]', _wn) if c.strip()]
+    _kept = [c for c in _clauses if not _bad_face(c)]
+    # 有任一子句被判定为时间不符时整段重建，避免只剩半句
+    ai['wx_note'] = _rule_wx_note() if (not _kept or len(_kept) < len(_clauses)) else '；'.join(_kept)
+    # TAF 要点若照抄了窗口外变化组，改用规则重建（只保留覆盖时刻的变化组）
+    _irr = set()
+    for _x in _ti.values():
+        _irr.update(_x['tokens'])
+    _tn = str(ai.get('taf_note') or '')
+    if _tn and _irr and any(tok in _tn for tok in _irr):
+        _bits = []
+        for _key, _icao, _phase in (('dep_taf', brief.get('dep'), '起飞'),
+                                    ('taf', brief.get('arr'), '落地')):
+            _t = brief.get(_key) or {}
+            if not (_t and _t.get('covers')):
+                continue
+            _seg = f"{_icao} {_phase} {_t.get('base') or '基报缺失'}"
+            _tg = _t.get('target_groups') or []
+            if _tg:
+                _seg += '，覆盖时刻：' + '、'.join(str(g)[:60] for g in _tg)
+            else:
+                _seg += '，无覆盖时刻变化组'
+            _bits.append(_seg)
+        ai['taf_note'] = '；'.join(_bits) + ('。' if _bits else '')
     # 窗口外的 TAF 变化组也不要在 notes 里讨论（模型常误判是否在窗口内）
     _irr_tokens = set()
     for _x in _ti.values():
