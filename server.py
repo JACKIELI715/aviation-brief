@@ -928,6 +928,14 @@ def classify_notam(notam, fw_start=None, fw_end=None):
         op_alt = (lo is None) or (lo <= 150)
         return 'MED' if (near_arpt and op_alt) else 'LOW'
 
+    # ── ATS 航段不可用/改航、RNAV(RNP) 进近程序修订 → MED ──
+    if re.search(r'SEGMENT\s+[A-Z0-9]+-[A-Z0-9]+\s+OF\s+ATS\s+RTE|'
+                 r'ATS\s+RTE\s+[A-Z]\d{1,3}[A-Z]?[\s\S]{0,40}?NOT\s+AVBL', desc):
+        return 'MED'
+    if re.search(r'RNAV\s*\(RNP\)', desc) and re.search(r'\bRWY\s*\d', desc) and \
+       re.search(r'\bDA\s*\d+|\bHAT\s*\d+|ORIG-', desc):
+        return 'MED'
+
     # MED: runway issues (EN)
     if any(kw in desc for kw in ['RWY CLSD', 'RUNWAY CLOSED', 'RWY DISTANCE REDUCED',
                                    'TORA CHANGED', 'TODA CHANGED', 'ASDA CHANGED', 'LDA CHANGED']):
@@ -1354,7 +1362,7 @@ def _parse_icao_notams(text):
                 m_perm = re.search(r'C\)\s*:?\s*(PERM|UFN)', b, re.IGNORECASE)
                 if m_perm:
                     expires = 'PERMANENT'
-        m_e = re.search(r'E\)\s*([\s\S]+?)(?=\s*[FGR]\)|$)', b)
+        m_e = re.search(r'E\)\s*([\s\S]+?)(?=\s+[FGR]\)|$)', b)
         if m_e:
             desc = re.sub(r'\s+', ' ', m_e.group(1)).strip()
         else:
@@ -1553,10 +1561,10 @@ def fetch_notams_faa(icao):
             elif re.search(r'C\)\s*(PERM|UFN)', raw, re.IGNORECASE):
                 exp = 'PERMANENT'
             # D) 生效时段（每周/每日固定窗口），FAA 的 E) 正文里没有，必须单独取
-            md = re.search(r'D\)\s*([\s\S]+?)(?=\s*[EFGR]\)|$)', raw)
+            md = re.search(r'D\)\s*([\s\S]+?)(?=\s+[EFGR]\)|$)', raw)
             if md:
                 sched = re.sub(r'\s+', ' ', md.group(1)).strip()
-            me = re.search(r'E\)\s*([\s\S]+?)(?=\s*[FGR]\)|$)', raw)
+            me = re.search(r'E\)\s*([\s\S]+?)(?=\s+[FGR]\)|$)', raw)
             if me:
                 desc = re.sub(r'\s+', ' ', me.group(1)).strip()
         if not desc:
@@ -2408,6 +2416,9 @@ AGENT_SYSTEM_PROMPT = """你是航空运行方向的 WX / TAF / NOTAM 判读智�
   · 无人机：UNMANNED ACFT / UAS / UAV / DRONE →「无人机活动」；圆形区域写半径、架数/重量（如「无人机活动（半径404m，2架/4.3kg）」）；BEYOND VISUAL LINE OF SIGHT / BVLOS →「无人机活动（超视距）」。不要写坐标。
   · 烟花/激光/探照灯：FIREWORK / LASER / SEARCHLIGHT →「烟花活动（半径、高xxm AGL）」，有高度必须写高度；不得写成「机场运行通告」。
   · 地面标志磨损：TWY CL MARKING … PARTLY ERASED / SIDE STRIPE MARKING … ERASED / DIRECTION SIGN … ERASED →「地面标志磨损（N2、F/T 滑行道中线）」，不要写「滑行道通告，详见原文」。
+  · ATS 航段不可用/改航：SEGMENT X-Y OF ATS RTE G586 NOT AVBL … ADJUSTED TO ATS RTE V147,V148 →「G586 航段 X-Y 不可用，改经 V147/V148，按 ATC 指令」；不得写成「灯光通告」。
+  · VOR 径向线限制：EHF VOR R-126 UNUSABLE BEYOND 40 NM →「EHF VOR R-126 40NM 以外不可用」；能识别航路时带航路名。
+  · RNAV(RNP) 进近程序修订：RNAV (RNP) Z RWY 25R … DA 484/HAT 380 ALL CATS →「RWY25R RNAV(RNP) Z 进近程序修订（DA 484ft/HAT 380ft）」，不得只写「跑道通告，详见原文」。
   · 障碍灯失效：OBST LGT U/S →「障碍灯不工作（建筑/烟囱/输电塔）」，不得写成「临时障碍物」。
   · 机位设备：VISUAL-DOCKING-GUIDANCE-SYSTEM U/S →「VDGS 不可用」；涉及 TSAT →「TSAT 显示不可用（VDGS 故障）」。
   · 程序修订：ILS/LOC ... AMDT xx →「RWYxx 进近程序修订（AMDT xx）」；FAA 的 xxx DEPARTURE ... TRANSITION NA →「xxx 离场程序修订（过渡仅限 RNAV/GPS）」。
@@ -2963,6 +2974,13 @@ def _enforce_level_rules(desc, lvl, notam=None):
     if re.search(r'MARKING|\bMARK\b|DIRECTION\s+SIGN', d, re.I) and \
        re.search(r'ERASED|FADED|OBSCURED|WORN', d, re.I) and lvl == 'LOW':
         return 'GND CHECK'
+    # ATS 航段不可用/改航、RNAV(RNP) 进近程序修订不得判低
+    if re.search(r'SEGMENT\s+[A-Z0-9]+-[A-Z0-9]+\s+OF\s+ATS\s+RTE|'
+                 r'ATS\s+RTE\s+[A-Z]\d{1,3}[A-Z]?[\s\S]{0,40}?NOT\s+AVBL', d, re.I) and lvl in ('LOW', 'GND CHECK'):
+        return 'MED'
+    if re.search(r'RNAV\s*\(RNP\)', d, re.I) and re.search(r'\bRWY\s*\d', d, re.I) and \
+       re.search(r'\bDA\s*\d+|\bHAT\s*\d+|ORIG-', d, re.I) and lvl in ('LOW', 'GND CHECK'):
+        return 'MED'
     light_off = bool(re.search(r'\bLGT\b|\bLIGHTS?\b|LIGHTING|灯', d, re.I)
                      and re.search(r'CLSD|CLOSED|U/S|UNSERVICEABLE|UNSVC|OUT OF SERVICE|不工作|关闭|停用|不可用', d, re.I)
                      and not re.search(r'OBST\s*LGT|障碍灯', d, re.I))
