@@ -425,7 +425,8 @@ def get_wx(icao, date_str, target_hour_bjt):
         f'https://api.open-meteo.com/v1/forecast?'
         f'latitude={lat}&longitude={lon}'
         '&hourly=precipitation,precipitation_probability,rain,'
-        'wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility,weather_code'
+        'wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility,weather_code,'
+        'temperature_2m,apparent_temperature,dew_point_2m'
         f'&start_date={date_str}&end_date={date_str}'
         '&timezone=Asia%2FShanghai&wind_speed_unit=ms'
     )
@@ -451,6 +452,9 @@ def get_wx(icao, date_str, target_hour_bjt):
             'vis': h['visibility'][i],
             'wx_code': h['weather_code'][i],
             'wx_name': WX_NAME.get(h['weather_code'][i], str(h['weather_code'][i])),
+            'temp': h['temperature_2m'][i],
+            'feels': h['apparent_temperature'][i],
+            'dew': h['dew_point_2m'][i],
         }
     except Exception as e:
         return None
@@ -548,6 +552,22 @@ def taf_target_in_group(valid_str, group_str, target_utc_h, target_utc_m, date_s
     except:
         return False
 
+def _attach_taf_temps(result, raw, date_str):
+    """解析 TAF 的 TX/TN 温度极值（只展示，不参与风险），并换算成 BJT。"""
+    for _tag, _key in (('TX', 'tx'), ('TN', 'tn')):
+        # TAF 温度组格式 TX22/1407Z（日+小时）；长时效 TAF 可出现多组，取最高/最低
+        _vals = re.findall(rf'{_tag}(\d{{2}})/(\d{{2}})(\d{{2}})Z', raw or '')
+        if not _vals:
+            continue
+        _pick = max(_vals, key=lambda x: int(x[0])) if _tag == 'TX' else min(_vals, key=lambda x: int(x[0]))
+        _c, _d, _hh = map(int, _pick)
+        try:
+            _dt = datetime.strptime(date_str, '%Y-%m-%d').replace(day=_d, hour=_hh, minute=0) \
+                  + timedelta(hours=8)
+            result[_key] = {'c': _c, 'bjt': f'{_dt.day}日{_dt:%H:%M}'}
+        except Exception:
+            result[_key] = {'c': _c, 'bjt': ''}
+
 def get_taf(icao, date_str, target_utc_h, target_utc_m):
     """Fetch TAF from multiple sources, return best one."""
     sources = []
@@ -590,6 +610,7 @@ def get_taf(icao, date_str, target_utc_h, target_utc_m):
         'covers': covers,
         'raw': best_raw,
     }
+    _attach_taf_temps(result, best_raw, date_str)
 
     if covers:
         groups = parse_taf_groups(best_raw)
@@ -1395,6 +1416,7 @@ def build_manual_taf(raw_text, target_utc_h, target_utc_m, date_str):
         return {'error': 'NO_TAF', 'message': 'TAF格式错误，请粘贴完整TAF(含TAF头)'}
     covers = taf_valid_covers(valid, target_utc_h, target_utc_m, date_str)
     result = {'source': '手动粘贴', 'issue': issue, 'valid': valid, 'covers': covers, 'raw': raw}
+    _attach_taf_temps(result, raw, date_str)
     if covers:
         groups = parse_taf_groups(raw)
         result['base'] = groups['BASE']
@@ -2062,6 +2084,9 @@ def build_brief(params):
             'vis_1': arr_wx_1['vis'], 'vis_2': arr_wx_2['vis'],
             'wx_code_1': arr_wx_1['wx_code'], 'wx_code_2': arr_wx_2['wx_code'],
             'wx_name_1': arr_wx_1['wx_name'], 'wx_name_2': arr_wx_2['wx_name'],
+            'temp_1': arr_wx_1.get('temp'), 'temp_2': arr_wx_2.get('temp'),
+            'feels_1': arr_wx_1.get('feels'), 'feels_2': arr_wx_2.get('feels'),
+            'dew_1': arr_wx_1.get('dew'), 'dew_2': arr_wx_2.get('dew'),
         }
         worst_pop = max(arr_wx_1['pop'], arr_wx_2['pop'])
         worst_vis = min(arr_wx_1['vis'], arr_wx_2['vis'])

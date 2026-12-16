@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-16-43">
+<meta name="app-build" content="2026-12-16-44">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -1414,11 +1414,13 @@ async function fillClientFallbacks(data, dep, arr, date, dep_time, arr_time) {
         ...w1, icao: arr,
         pop_1: w1.pop, precip_1: w1.precip, wind_dir_1: w1.wind_dir,
         wind_spd_1: w1.wind_spd, wind_gst_1: w1.wind_gst, vis_1: w1.vis, wx_name_1: w1.wx_name,
+        temp_1: w1.temp, feels_1: w1.feels, dew_1: w1.dew,
       };
       if (w2) {
         data.arr_wx.pop_2 = w2.pop; data.arr_wx.precip_2 = w2.precip;
         data.arr_wx.wind_dir_2 = w2.wind_dir; data.arr_wx.wind_spd_2 = w2.wind_spd;
         data.arr_wx.wind_gst_2 = w2.wind_gst; data.arr_wx.vis_2 = w2.vis; data.arr_wx.wx_name_2 = w2.wx_name;
+        data.arr_wx.temp_2 = w2.temp; data.arr_wx.feels_2 = w2.feels; data.arr_wx.dew_2 = w2.dew;
       }
       data.arr_wx.risk = riskWx(
         Math.max(w1.pop, w2 ? w2.pop : w1.pop),
@@ -1489,12 +1491,13 @@ async function buildLocalBrief(dep, arr, date, dep_time, arr_time, arr_date_in) 
     wxPromises.push(
       fetchWxDirect(arr, arrDate, h1).then(w1 => {
         if (w1) {
-          data.arr_wx = { ...w1, pop_1: w1.pop, precip_1: w1.precip, wind_dir_1: w1.wind_dir, wind_spd_1: w1.wind_spd, wind_gst_1: w1.wind_gst, vis_1: w1.vis, wx_name_1: w1.wx_name };
+          data.arr_wx = { ...w1, pop_1: w1.pop, precip_1: w1.precip, wind_dir_1: w1.wind_dir, wind_spd_1: w1.wind_spd, wind_gst_1: w1.wind_gst, vis_1: w1.vis, wx_name_1: w1.wx_name, temp_1: w1.temp, feels_1: w1.feels, dew_1: w1.dew };
           return fetchWxDirect(arr, h1+1 >= 24 ? new Date(new Date(arrDate+'T00:00:00Z').getTime()+86400000).toISOString().slice(0,10) : arrDate, (h1+1)%24).then(w2 => {
             if (w2) {
               data.arr_wx.pop_2 = w2.pop; data.arr_wx.precip_2 = w2.precip;
               data.arr_wx.wind_dir_2 = w2.wind_dir; data.arr_wx.wind_spd_2 = w2.wind_spd; data.arr_wx.wind_gst_2 = w2.wind_gst;
               data.arr_wx.vis_2 = w2.vis; data.arr_wx.wx_name_2 = w2.wx_name;
+              data.arr_wx.temp_2 = w2.temp; data.arr_wx.feels_2 = w2.feels; data.arr_wx.dew_2 = w2.dew;
             }
           });
         }
@@ -1562,7 +1565,7 @@ async function resolveAirport(icao) {
 async function fetchWxDirect(icao, dateStr, hour) {
   const ap = await resolveAirport(icao);
   if (!ap) return null;
-  const url = `https://api.open-meteo.com/v1/forecast?latitude=${ap.lat}&longitude=${ap.lon}&hourly=precipitation,precipitation_probability,rain,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility,weather_code&start_date=${dateStr}&end_date=${dateStr}&timezone=Asia%2FShanghai&wind_speed_unit=ms`;
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${ap.lat}&longitude=${ap.lon}&hourly=precipitation,precipitation_probability,rain,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility,weather_code,temperature_2m,apparent_temperature,dew_point_2m&start_date=${dateStr}&end_date=${dateStr}&timezone=Asia%2FShanghai&wind_speed_unit=ms`;
   const resp = await fetch(url);
   if (!resp.ok) return null;
   const j = await resp.json();
@@ -1578,6 +1581,7 @@ async function fetchWxDirect(icao, dateStr, hour) {
     wind_gst: Math.round(h.wind_gusts_10m[idx]*10)/10,
     vis: Math.round(h.visibility[idx]), wx_code: h.weather_code[idx],
     wx_name: WX_NAME[h.weather_code[idx]] || String(h.weather_code[idx]),
+    temp: h.temperature_2m[idx], feels: h.apparent_temperature[idx], dew: h.dew_point_2m[idx],
   };
   wx.risk = riskWx(wx.pop, wx.vis, wx.wx_code);
   return wx;
@@ -1589,6 +1593,31 @@ function riskWx(pop, vis, code) {
   if ((pop != null && pop > 70 && vis != null && vis < 3000)) return 'HIGH';
   if ((pop != null && 30 <= pop && pop <= 70) || (vis != null && 800 <= vis && vis <= 5000)) return 'MED';
   return 'LOW';
+}
+
+// WX 温度/露点展示（起飞单点用 '_'，落地两点用 '_1'/'_2'；只展示，不参与风险）
+function wxTempText(w, suf) {
+  const num = v => Math.round(v);
+  const t1 = suf === '_' ? w.temp : w['temp_1'];
+  const t2 = suf === '_' ? null : w['temp_2'];
+  const f = suf === '_' ? w.feels : w['feels_1'];
+  const d1 = suf === '_' ? w.dew : w['dew_1'];
+  const d2 = suf === '_' ? null : w['dew_2'];
+  const bits = [];
+  if (t1 != null && t2 != null && t2 !== t1) bits.push(`温度 ${num(t1)}–${num(t2)}℃`);
+  else if (t1 != null) bits.push(`温度 ${num(t1)}℃`);
+  if (f != null) bits.push(`体感 ${num(f)}℃`);
+  if (d1 != null && d2 != null && d2 !== d1) bits.push(`露点 ${num(d1)}–${num(d2)}℃`);
+  else if (d1 != null) bits.push(`露点 ${num(d1)}℃`);
+  return bits.length ? ' / ' + bits.join(' / ') : '';
+}
+
+// TAF TX/TN 温度极值展示（BJT）
+function tafTempText(t) {
+  const bits = [];
+  if (t && t.tx && t.tx.c != null) bits.push(`最高 ${t.tx.c}℃${t.tx.bjt ? `（${t.tx.bjt} BJT）` : ''}`);
+  if (t && t.tn && t.tn.c != null) bits.push(`最低 ${t.tn.c}℃${t.tn.bjt ? `（${t.tn.bjt} BJT）` : ''}`);
+  return bits.length ? ' / ' + bits.join(' / ') : '';
 }
 
 // ═══════════════════════ TAF 解析 ═══════════════════════
@@ -1641,6 +1670,19 @@ function parseTafCore(raw, icao, arrTime, date, isOvernight, source) {
   const covers = s <= t && t <= e;
 
   const result = { source, issue: mIssue[1] + 'Z', valid: mValid[1] + '/' + mValid[2], covers };
+
+  // TX/TN 温度极值（UTC→BJT，跨日自动推进；仅展示，不参与风险）
+  for (const [tag, key] of [['TX', 'tx'], ['TN', 'tn']]) {
+    // TAF 温度组格式 TX22/1407Z（日+小时）；长时效 TAF 可出现多组，取最高/最低
+    const all = Array.from(raw.matchAll(new RegExp(tag + '(\\d{2})/(\\d{2})(\\d{2})Z', 'g')))
+      .map(m => [parseInt(m[1]), parseInt(m[2]), parseInt(m[3])]);
+    if (!all.length) continue;
+    const pick = all.reduce((a, b) => (tag === 'TX' ? (b[0] > a[0] ? b : a) : (b[0] < a[0] ? b : a)));
+    const [c, dd, hh] = pick;
+    const base = new Date(date + 'T00:00:00Z');
+    const dt = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), dd, hh, 0) + 8 * 3600 * 1000);
+    result[key] = { c, bjt: `${dt.getUTCDate()}日${String(dt.getUTCHours()).padStart(2, '0')}:${String(dt.getUTCMinutes()).padStart(2, '0')}` };
+  }
 
   if (covers) {
     // 分组解析
@@ -2568,7 +2610,7 @@ function renderResult(data) {
     const w = data.dep_wx;
     const risk = w.risk || 'LOW';
     html += `<div class="section"><div class="section-header">WX · ${data.dep} ${data.dep_name || ''}</div>
-      <div class="section-line ${lineCls(risk)}">${tagHtml(risk)}${data.dep} ${data.dep_time}BJT WX | RA ${w.precip}mm / POP ${w.pop}% / WIND ${w.wind_dir}° ${w.wind_spd}mps G${w.wind_gst} / VIS ${w.vis}m / ${w.wx_name} / RISK ${risk}</div></div>`;
+      <div class="section-line ${lineCls(risk)}">${tagHtml(risk)}${data.dep} ${data.dep_time}BJT WX | RA ${w.precip}mm / POP ${w.pop}% / WIND ${w.wind_dir}° ${w.wind_spd}mps G${w.wind_gst} / VIS ${w.vis}m / ${w.wx_name}${wxTempText(w, '_')} / RISK ${risk}</div></div>`;
     if (risk === 'HIGH') { overallRisk = 'HIGH'; conclusionItems.push(`起飞场 ${data.dep} ${data.dep_time}BJT WX RISK HIGH`); }
     else if (risk === 'MED') { if (overallRisk === 'LOW') overallRisk = 'MED'; conclusionItems.push(`起飞场 ${data.dep} ${data.dep_time}BJT WX RISK MED`); }
   } else {
@@ -2582,7 +2624,7 @@ function renderResult(data) {
     const risk = w.risk || 'LOW';
     const arrH = parseInt(data.arr_time.substring(0, 2));
     html += `<div class="section"><div class="section-header">WX · ${data.arr} ${data.arr_name || ''}</div>
-      <div class="section-line ${lineCls(risk)}">${tagHtml(risk)}${data.arr} ${String(arrH).padStart(2,'0')}00-${String(arrH+1).padStart(2,'0')}00BJT WX | RA ${w.precip_1}-${w.precip_2 != null ? w.precip_2 : w.precip_1}mm / POP ${w.pop_1}-${w.pop_2 != null ? w.pop_2 : w.pop_1}% / WIND ${w.wind_dir_1}-${w.wind_dir_2 != null ? w.wind_dir_2 : w.wind_dir_1}° ${w.wind_spd_1}-${w.wind_spd_2 != null ? w.wind_spd_2 : w.wind_spd_1}mps G${w.wind_gst_1}-${w.wind_gst_2 != null ? w.wind_gst_2 : w.wind_gst_1} / VIS ${w.vis_1}→${w.vis_2 != null ? w.vis_2 : w.vis_1}m / ${w.wx_name_1}-${w.wx_name_2 != null ? w.wx_name_2 : w.wx_name_1} / RISK ${risk}</div></div>`;
+      <div class="section-line ${lineCls(risk)}">${tagHtml(risk)}${data.arr} ${String(arrH).padStart(2,'0')}00-${String(arrH+1).padStart(2,'0')}00BJT WX | RA ${w.precip_1}-${w.precip_2 != null ? w.precip_2 : w.precip_1}mm / POP ${w.pop_1}-${w.pop_2 != null ? w.pop_2 : w.pop_1}% / WIND ${w.wind_dir_1}-${w.wind_dir_2 != null ? w.wind_dir_2 : w.wind_dir_1}° ${w.wind_spd_1}-${w.wind_spd_2 != null ? w.wind_spd_2 : w.wind_spd_1}mps G${w.wind_gst_1}-${w.wind_gst_2 != null ? w.wind_gst_2 : w.wind_gst_1} / VIS ${w.vis_1}→${w.vis_2 != null ? w.vis_2 : w.vis_1}m / ${w.wx_name_1}-${w.wx_name_2 != null ? w.wx_name_2 : w.wx_name_1}${wxTempText(w, '_1', '_2')} / RISK ${risk}</div></div>`;
     if (risk === 'HIGH') { overallRisk = 'HIGH'; conclusionItems.push(`到达场 ${data.arr} 落地时段 WX RISK HIGH (VIS ${w.vis_1}m)`); }
     else if (risk === 'MED') { if (overallRisk === 'LOW') overallRisk = 'MED'; conclusionItems.push(`到达场 ${data.arr} 落地时段 WX ${w.vis_1}→${w.vis_2}m VIS需关注`); }
   } else {
@@ -2634,7 +2676,7 @@ function renderResult(data) {
     const tRisk = t.covers ? (t.risk || 'LOW') : 'LOW';
     const tCls = t.covers && t.risk === 'HIGH' ? 'risk-high' : t.covers && t.risk === 'MED' ? 'risk-med' : 'risk-low';
     html += `<div class="section"><div class="section-header">TAF · ${icao} <span class="count" style="margin-left:auto">${t.source}</span></div>
-      <div class="section-line ${tCls}">${tagHtml(tRisk)}${icao} TAF | ISSUE ${t.issue} / VALID ${t.valid} / ${coverLabel}</div>`;
+      <div class="section-line ${tCls}">${tagHtml(tRisk)}${icao} TAF | ISSUE ${t.issue} / VALID ${t.valid} / ${coverLabel}${tafTempText(t)}</div>`;
     const hiGroups = t.covers ? [...(t.target_groups || []), ...(t.impact_groups || [])] : [];
     if (t.raw) {
       html += `<div class="section-line ${tCls}">${tagHtml(tRisk)}${icao} TAF | ${tafRawHtml(t.raw, hiGroups)}</div>`;
