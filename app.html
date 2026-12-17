@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-17-51">
+<meta name="app-build" content="2026-12-17-52">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -2070,7 +2070,8 @@ function parseIcaoBlocks(text, byAirport, unrecognized) {
 
     // 描述: E) 行 (至 F)/G)/R) 或块尾)；无E)则用全文
     const mE = b.match(/E\)\s*:?\s*([\s\S]+?)(?=\s+[FGR]\)|$)/);
-    const desc = mE ? mE[1].replace(/\s+/g, ' ').trim() : b.replace(/\s+/g, ' ').trim();
+    const desc = (mE ? mE[1].replace(/\s+/g, ' ').trim() : b.replace(/\s+/g, ' ').trim())
+      .replace(/<\/?[A-Za-z][^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 
     const mQ = b.match(/Q\)\s*:?\s*[A-Z]{4}\/([A-Z]{5})/);
     if (!byAirport[icao]) byAirport[icao] = [];
@@ -2255,6 +2256,8 @@ function parseFaaNotams(json) {
     if (!desc) desc = raw.replace(/\s+/g, ' ').trim();
     if (!desc) continue;
     desc = decodeEntities(desc);
+    // FAA 原文可能带 <B>/<BR> 等 HTML 标签，先清掉
+    desc = desc.replace(/<\/?[A-Za-z][^>]*>/g, ' ');
     // 清洗 FAA 表格残片：CLSDTWY → CLSD TWY；去掉 RSTRCTN>0? TO| 噪声
     desc = desc.replace(/\bCLSD(?=(?:TWY|RWY|TXL|APRON|LINK|STAND))/g, 'CLSD ')
                .replace(/\s*RSTRCTN>0\?\s*TO\|?/g, '')
@@ -2662,6 +2665,20 @@ function summarizeApproachAmdt(desc) {
   if (/ALL\s+CATS/.test(d)) bits.push('ALL CATS');
   if (!bits.length && /ORIG-/.test(d)) bits.push('最低标准/能见度变更');
   return `RWY${rwy} ${kind}${letter ? ' ' + letter : ''} 进近程序修订${bits.length ? '（' + bits.join('/') + '）' : ''}`;
+}
+
+// FAA 塔灯/障碍灯不工作（TOWER LGT ... U/S / OBST LGT U/S）
+function summarizeObstacleLight(desc, n) {
+  const d = String(desc || '').toUpperCase();
+  if (!/(?:OBST(?:ACLE)?|TOWER)\s*LGT/.test(d)) return '';
+  if (!/U\/S|UNSERVICEABLE|OUT OF SERVICE|不工作/.test(d)) return '';
+  const h = d.match(/(\d{2,5})\s*FT\s*\((\d{2,5})\s*FT\s*AGL\)/);
+  const bits = [];
+  if (h) bits.push(`${h[1]}ft/${h[2]}ft AGL`);
+  const pos = n && isFinite(parseFloat(n.term_nm))
+    ? `${n.term_dir || ''}侧${parseFloat(n.term_nm).toFixed(1)}NM` : '';
+  if (pos) bits.push(`本场${pos}`);
+  return `塔灯不工作${bits.length ? '（' + bits.join('，') + '）' : ''}`;
 }
 
 // FAA 海上钻井平台/固定平台障碍物（RIG ... FLAGGED AND LGTD）
@@ -4116,6 +4133,10 @@ function summarizeMed(desc, n) {
   const d = desc.toUpperCase();
   const rwyChgMed = summarizeRwyClosureChange(desc);
   if (rwyChgMed) return rwyChgMed;
+  const obsMed = summarizeObstacleLight(desc, n);
+  if (obsMed) return obsMed;
+  const rigMed = summarizeFaaRig(desc, n);
+  if (rigMed) return rigMed;
   // ── 烟花/激光/无人机活动区（带半径、高度、距本场方位距离）──
   const areaAct = summarizeAreaActivity(desc, n);
   if (areaAct) return areaAct;
@@ -4491,6 +4512,10 @@ function summarizeTwyLight(desc) {
 
 function summarizeGnd(desc, n) {
   const d = desc.toUpperCase();
+  const obsGnd = summarizeObstacleLight(desc, n);
+  if (obsGnd) return obsGnd;
+  const rigGnd = summarizeFaaRig(desc, n);
+  if (rigGnd) return rigGnd;
   // ── FAA 设施不符合标准（等待位置标志/跑道保护灯 NOT STD）──
   const notStdGnd = summarizeFaaNotStd(desc);
   if (notStdGnd) return notStdGnd;
@@ -4760,6 +4785,8 @@ function summarizeRwyClosureChange(desc) {
 
 function summarizeLow(desc, n) {
   const d = desc.toUpperCase();
+  const obsLow = summarizeObstacleLight(desc, n);
+  if (obsLow) return obsLow;
   // ── 烟花/激光/无人机活动区、地面标志磨损：先给具体摘要 ──
   const areaActLow = summarizeAreaActivity(desc, n);
   if (areaActLow) return areaActLow;

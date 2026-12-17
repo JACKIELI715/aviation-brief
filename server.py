@@ -928,6 +928,10 @@ def classify_notam(notam, fw_start=None, fw_end=None):
     if re.search(r'NO INFLUENCE ON TAKEOFF AND LANDING PERFORMANCE|NO IMPACT ON TAKE-?OFF', desc) or \
        re.search(r'对起飞和着陆性能(均)?无影响|对起降性能(均)?无影响|对起飞着陆性能(均)?无影响|对性能无影响|无程序影响', desc):
         return 'LOW'
+    # 障碍物/障碍灯/钻井平台/塔吊：不进入风险摘要，除非明确影响起飞标准或程序
+    if re.search(r'\bRIG\b|\bPLATFORM\b|(?:TOWER|OBST(?:ACLE)?)\s+LGT|\bCRANE\b|WIND\s*TURBINE', desc, re.I):
+        if not re.search(r'TAKE-?OFF\s+MINIMUMS|PROCEDURE\s+AFFECTED|飞行程序', desc, re.I):
+            return 'LOW'
 
     # ── 烟花/激光/无人机活动区：按到本场距离 + 高度判定 ──
     # 机场级通告以本场为参照（term_ref='this'），区域通告以最近起降场为参照
@@ -1634,6 +1638,8 @@ def fetch_notams_faa(icao):
         if not desc:
             continue
         desc = html.unescape(desc)
+        # FAA 原文可能带 <B>/<BR> 等 HTML 标签，先清掉再解析/摘要
+        desc = re.sub(r'</?[A-Za-z][^>]*>', ' ', desc)
         # 清洗 FAA 返回的表格残片：CLSDTWY → CLSD TWY；去掉 RSTRCTN>0? TO| 噪声
         desc = re.sub(r'\bCLSD(?=(?:TWY|RWY|TXL|APRON|LINK|STAND))', 'CLSD ', desc)
         desc = re.sub(r'\s*RSTRCTN>0\?\s*TO\|?', '', desc)
@@ -3052,6 +3058,10 @@ def _enforce_level_rules(desc, lvl, notam=None):
     d = desc or ''
     if not lvl:
         return lvl
+    # 障碍物/障碍灯/钻井平台：本身不参与风险摘要；只有明确影响起飞标准/程序时才升级
+    if re.search(r'\bRIG\b|\bPLATFORM\b|(?:TOWER|OBST(?:ACLE)?)\s+LGT|\bCRANE\b|WIND\s*TURBINE', d, re.I):
+        if not re.search(r'TAKE-?OFF\s+MINIMUMS|PROCEDURE\s+AFFECTED|飞行程序', d, re.I):
+            return 'LOW'
     # 活动区（烟花/无人机）按到本场距离兜底：近距离不得判低
     term = (notam or {}).get('term_nm')
     if term is not None and term <= 30:
