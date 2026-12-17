@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-17-52">
+<meta name="app-build" content="2026-12-18-55">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -233,6 +233,18 @@ if ('serviceWorker' in navigator) {
     .form-card, .quick-routes, .paste-card, .footer { display: none; }
     .result { display: block !important; }
   }
+  .wxmap-card { border:1px solid var(--rule); border-radius:var(--radius); padding:10px; margin-bottom:10px; background:var(--bg2); }
+  .wxmap-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; flex-wrap:wrap; }
+  .wxmap-title { font-size:12px; font-weight:700; color:var(--ink); }
+  .wxmap-load { background:var(--bg3); border:1px solid var(--accent); color:var(--accent); font-size:11px; padding:5px 12px; border-radius:4px; cursor:pointer; }
+  .wxmap-load:disabled { border-color:var(--rule); color:var(--muted); }
+  .wxmap-tabs { display:flex; gap:6px; margin:0 0 8px; flex-wrap:wrap; }
+  .wxmap-tab { background:var(--bg3); border:1px solid var(--rule); color:var(--muted); font-size:11px; padding:5px 10px; border-radius:4px; cursor:pointer; }
+  .wxmap-tab.active { color:var(--accent); border-color:var(--accent); }
+  .wxmap-frame { position:relative; width:100%; height:360px; border:1px solid var(--rule); border-radius:var(--radius); overflow:hidden; background:var(--bg3); display:flex; align-items:center; justify-content:center; }
+  .wxmap-frame iframe { width:100%; height:100%; border:0; display:block; }
+  .wxmap-ph { font-size:11px; color:var(--muted); text-align:center; padding:0 18px; line-height:1.6; }
+  .wxmap-note { font-size:10px; color:var(--gray); margin-top:6px; line-height:1.5; }
 </style>
 </head>
 <body>
@@ -3522,6 +3534,17 @@ function firConclusionText(fd) {
   return parts.join('；');
 }
 
+// Windy 嵌入地址：embed 只支持"相对现在的小时偏移"（calendar=in + forecast=小时），
+// 因此按目标 UTC 时刻换算成距当前的整点小时数，加载时定位到该预报时刻。
+function windyEmbedUrl(lat, lon, zoom, tsMs, overlay) {
+  const la = lat.toFixed(3), lo = lon.toFixed(3);
+  const hours = Math.max(0, Math.min(235, Math.round(((tsMs != null ? tsMs : Date.now()) - Date.now()) / 3600000)));
+  return `https://embed.windy.com/embed2.html?lat=${la}&lon=${lo}&detailLat=${la}&detailLon=${lo}` +
+    `&width=650&height=420&zoom=${zoom}&level=surface&overlay=${overlay}&product=ecmwf` +
+    `&menu=&message=&marker=true&type=map&calendar=in&forecast=${hours}` +
+    `&pressure=&location=coordinates&detail=&metricWind=default&metricTemp=default&radarRange=-1`;
+}
+
 function renderResult(data) {
   const el = document.getElementById('result');
   let html = '';
@@ -3548,8 +3571,8 @@ function renderResult(data) {
       const dir = wm[1] === 'VRB' ? 'VRB' : (+wm[1]) + '°';
       if (wm[3]) {
         gustMs = Math.round(toMs(+wm[3]));
-        bits.push(`风${dir} ${spd}m/s 阵风${gustMs}m/s`);
-      } else bits.push(`风${dir} ${spd}m/s`);
+        bits.push(`风向${dir} 风速${spd}m/s 阵风${gustMs}m/s`);
+      } else bits.push(`风向${dir} 风速${spd}m/s`);
     }
     if (/\bCAVOK\b/.test(s)) bits.push('CAVOK');
     else {
@@ -3582,6 +3605,12 @@ function renderResult(data) {
     return `${typ}${per ? ' ' + per : ''}：${d.text || '无显著变化'}`;
   };
   const wxBrief = (icao, role, w, t) => {
+    const suf = role === '起飞' ? '_' : '_1';
+    const t1 = suf === '_' ? (w && w.temp) : (w && w.temp_1);
+    const t2 = suf === '_' ? null : (w && w.temp_2);
+    let tempTxt = '';
+    if (t1 != null) tempTxt = (t2 != null && Math.round(t2) !== Math.round(t1))
+      ? `${Math.round(t1)}–${Math.round(t2)}℃` : `${Math.round(t1)}℃`;
     // 1) TAF 覆盖本次起降时刻：base + 覆盖时刻组（无则给影响窗口组）
     if (t && !t.error && t.covers) {
       const base = decodeTafGroup(t.base || '');
@@ -3591,6 +3620,7 @@ function renderResult(data) {
       else if (ig.length) s += `；影响窗口：${ig.map(tafGroupText).join('；')}`;
       const gust = Math.max(base.gustMs, ...tg.map(g => decodeTafGroup(g).gustMs), 0);
       if (gust > 0) s += `；⚠阵风${gust}m/s`;
+      if (tempTxt) s += `；温度${tempTxt}`;
       return s;
     }
     // 2) 无 TAF 覆盖 → 用 WX（兼容到达场合并对象 vis_1/vis_2）
@@ -3602,11 +3632,15 @@ function renderResult(data) {
     const spd = w.wind_spd != null ? w.wind_spd : w.wind_spd_1;
     const gstList = [w.wind_gst, w.wind_gst_1, w.wind_gst_2].filter(v => typeof v === 'number');
     const gst = gstList.length ? Math.max(...gstList) : null;
+    // WX 阵风：有值就写在风里；⚠阵风 仅 ≥7.5m/s 才单独提示
+    const gustOn = gst != null && gst > 0;
+    const gustWarn = gst != null && gst >= 7.5;
     const bits = [];
     if (vis != null) bits.push(`能见度${vis}m`);
     if (wxName) bits.push(wxName);
-    if (dir != null && spd != null) bits.push(`风${dir}°/${Math.round(spd)}m/s${gst ? `阵风${Math.round(gst)}m/s` : ''}`);
-    if (gst != null && gst > 0) bits.push('⚠阵风');
+    if (dir != null && spd != null) bits.push(`风向${dir}° 风速${Math.round(spd)}m/s${gustOn ? ` 阵风${Math.round(gst)}m/s` : ''}`);
+    if (gustWarn) bits.push('⚠阵风');
+    if (tempTxt) bits.push(`温度${tempTxt}`);
     return `${icao} ${role}天气（WX）：${bits.length ? bits.join('、') : '无显著天气'}`;
   };
   const wxSeed = {};
@@ -3639,11 +3673,16 @@ function renderResult(data) {
   html += `<div class="flight-line"><span>✈</span> FLT | ${data.date} | ${data.dep} ${data.dep_time}BJT DEP → ${data.arr} ${data.arr_time}BJT ARR ${arrDateLabel}</div>`;
   if (data.ai) html += renderAICard(data.ai);
 
+  const gustG = v => (typeof v === 'number' && v > 0) ? ` G${v}` : '';
+  const arrG1 = data.arr_wx ? data.arr_wx.wind_gst_1 : null;
+  const arrG2 = data.arr_wx ? (data.arr_wx.wind_gst_2 != null ? data.arr_wx.wind_gst_2 : data.arr_wx.wind_gst_1) : null;
+  const arrGustOn = (typeof arrG1 === 'number' && arrG1 > 0) || (typeof arrG2 === 'number' && arrG2 > 0);
+  const arrGustTxt = arrGustOn ? ` G${arrG1}${arrG2 != null && arrG2 !== arrG1 ? `-${arrG2}` : ''}` : '';
   if (data.dep_wx) {
     const w = data.dep_wx;
     const risk = w.risk || 'LOW';
     html += `<div class="section"><div class="section-header">WX · ${data.dep} ${data.dep_name || ''}</div>
-      <div class="section-line ${lineCls(risk)}">${tagHtml(risk)}${data.dep} ${data.dep_time}BJT WX | RA ${w.precip}mm / POP ${w.pop}% / WIND ${w.wind_dir}° ${w.wind_spd}mps G${w.wind_gst} / VIS ${w.vis}m / ${w.wx_name}${wxTempText(w, '_')} / RISK ${risk}</div></div>`;
+      <div class="section-line ${lineCls(risk)}">${tagHtml(risk)}${data.dep} ${data.dep_time}BJT WX | RA ${w.precip}mm / POP ${w.pop}% / WIND ${w.wind_dir}° ${w.wind_spd}mps${gustG(w.wind_gst)} / VIS ${w.vis}m / ${w.wx_name}${wxTempText(w, '_')} / RISK ${risk}</div></div>`;
     if (risk === 'HIGH') { overallRisk = 'HIGH'; conclusionItems.push(`起飞场 ${data.dep} ${data.dep_time}BJT WX RISK HIGH`); }
     else if (risk === 'MED') { if (overallRisk === 'LOW') overallRisk = 'MED'; conclusionItems.push(`起飞场 ${data.dep} ${data.dep_time}BJT WX RISK MED`); }
   } else {
@@ -3657,13 +3696,43 @@ function renderResult(data) {
     const risk = w.risk || 'LOW';
     const arrH = parseInt(data.arr_time.substring(0, 2));
     html += `<div class="section"><div class="section-header">WX · ${data.arr} ${data.arr_name || ''}</div>
-      <div class="section-line ${lineCls(risk)}">${tagHtml(risk)}${data.arr} ${String(arrH).padStart(2,'0')}00-${String(arrH+1).padStart(2,'0')}00BJT WX | RA ${w.precip_1}-${w.precip_2 != null ? w.precip_2 : w.precip_1}mm / POP ${w.pop_1}-${w.pop_2 != null ? w.pop_2 : w.pop_1}% / WIND ${w.wind_dir_1}-${w.wind_dir_2 != null ? w.wind_dir_2 : w.wind_dir_1}° ${w.wind_spd_1}-${w.wind_spd_2 != null ? w.wind_spd_2 : w.wind_spd_1}mps G${w.wind_gst_1}-${w.wind_gst_2 != null ? w.wind_gst_2 : w.wind_gst_1} / VIS ${w.vis_1}→${w.vis_2 != null ? w.vis_2 : w.vis_1}m / ${w.wx_name_1}-${w.wx_name_2 != null ? w.wx_name_2 : w.wx_name_1}${wxTempText(w, '_1', '_2')} / RISK ${risk}</div></div>`;
+      <div class="section-line ${lineCls(risk)}">${tagHtml(risk)}${data.arr} ${String(arrH).padStart(2,'0')}00-${String(arrH+1).padStart(2,'0')}00BJT WX | RA ${w.precip_1}-${w.precip_2 != null ? w.precip_2 : w.precip_1}mm / POP ${w.pop_1}-${w.pop_2 != null ? w.pop_2 : w.pop_1}% / WIND ${w.wind_dir_1}-${w.wind_dir_2 != null ? w.wind_dir_2 : w.wind_dir_1}° ${w.wind_spd_1}-${w.wind_spd_2 != null ? w.wind_spd_2 : w.wind_spd_1}mps${arrGustTxt} / VIS ${w.vis_1}→${w.vis_2 != null ? w.vis_2 : w.vis_1}m / ${w.wx_name_1}-${w.wx_name_2 != null ? w.wx_name_2 : w.wx_name_1}${wxTempText(w, '_1', '_2')} / RISK ${risk}</div></div>`;
     if (risk === 'HIGH') { overallRisk = 'HIGH'; conclusionItems.push(`到达场 ${data.arr} 落地时段 WX RISK HIGH (VIS ${w.vis_1}m)`); }
     else if (risk === 'MED') { if (overallRisk === 'LOW') overallRisk = 'MED'; conclusionItems.push(`到达场 ${data.arr} 落地时段 WX ${w.vis_1}→${w.vis_2}m VIS需关注`); }
   } else {
     const hint = data.arr_coords_ok === false ? '(无机场坐标，无法获取)' : '';
     html += `<div class="section"><div class="section-header">WX · ${data.arr} ${data.arr_name || ''}</div><div class="section-line risk-low">WX获取失败${hint}</div></div>`;
     if (data.arr_coords_ok !== true) conclusionItems.push(`到达场 ${data.arr} WX数据缺失 — 请人工核实`);
+  }
+
+  // ── 图形天气：Windy 嵌入（起飞/落地机场 × 目标时刻 × 雨/雷暴）──
+  const depAp = AIRPORTS[data.dep], arrAp = AIRPORTS[data.arr];
+  const arrDate = data.arr_date || data.date;
+  const mapTargets = [];
+  if (depAp) mapTargets.push({ key: 'dep', label: '起飞', icao: data.dep, date: data.date, time: data.dep_time, ts: depMs, lat: depAp.lat, lon: depAp.lon });
+  if (arrAp && data.arr !== data.dep) mapTargets.push({ key: 'arr', label: '落地', icao: data.arr, date: arrDate, time: data.arr_time, ts: arrMs, lat: arrAp.lat, lon: arrAp.lon });
+  if (mapTargets.length) {
+    window.__wxMap = {};
+    const OVERLAYS = [['rain', '降水'], ['thunder', '雷暴'], ['gust', '阵风'], ['clouds', '云']];
+    html += `<div class="section"><div class="section-header">图形天气 · Windy <span class="count">ECMWF · 起降时刻雨/雷暴</span></div>`;
+    for (const m of mapTargets) {
+      const ts = m.ts != null ? m.ts : Date.now();
+      const utcH = String(new Date(ts).getUTCHours()).padStart(2, '0');
+      const zoom = 6;
+      window.__wxMap[m.key] = { lat: m.lat, lon: m.lon, zoom, ts };
+      html += `<div class="wxmap-card">
+        <div class="wxmap-head">
+          <span class="wxmap-title">${m.label} ${m.icao} · ${m.date} ${m.time}BJT（${utcH}Z）</span>
+          <button class="wxmap-load" data-key="${m.key}">加载预报图</button>
+        </div>
+        <div class="wxmap-tabs" data-key="${m.key}">
+          ${OVERLAYS.map(([o, n], i) => `<button class="wxmap-tab${i === 0 ? ' active' : ''}" data-key="${m.key}" data-overlay="${o}">${n}</button>`).join('')}
+        </div>
+        <div class="wxmap-frame" data-key="${m.key}"><div class="wxmap-ph">点击“加载预报图”显示${m.label}场 ${m.time}BJT 降水/雷暴预报<br>约 2–5 秒，仅此处延迟加载，不影响上方简报</div></div>
+        <div class="wxmap-note">已按目标时刻 ${m.time}BJT 定位（模型步长 3 小时，可能有 ±2 小时偏差，可拖底部时间轴微调）· 图形为 ECMWF 预报示意，仅辅助，以官方 WX/TAF 为准 · <a href="https://www.windy.com/${m.lat.toFixed(2)},${m.lon.toFixed(2)},${zoom}?rain" target="_blank" rel="noopener" style="color:var(--accent)">在 Windy 打开</a></div>
+      </div>`;
+    }
+    html += `</div>`;
   }
 
   // TAF 原文：覆盖目标时刻的变化组用粗体标出
@@ -3840,6 +3909,40 @@ function renderResult(data) {
   }
 
   el.innerHTML = html;
+  if (window.__wxMap) {
+    const maps = window.__wxMap;
+    const activeOverlay = card => {
+      const t = card.querySelector('.wxmap-tab.active');
+      return t ? t.getAttribute('data-overlay') : 'rain';
+    };
+    const mount = (card, key, overlay) => {
+      const m = maps[key];
+      if (!m) return;
+      const frame = card.querySelector('.wxmap-frame');
+      if (!frame) return;
+      frame.style.display = 'block';
+      frame.innerHTML = `<iframe src="${windyEmbedUrl(m.lat, m.lon, m.zoom, m.ts, overlay)}" title="Windy 图形天气" loading="lazy" referrerpolicy="no-referrer-when-downgrade"></iframe>`;
+    };
+    el.querySelectorAll('.wxmap-load').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const card = btn.closest('.wxmap-card');
+        const key = btn.getAttribute('data-key');
+        mount(card, key, activeOverlay(card));
+        btn.disabled = true;
+        btn.textContent = '已加载';
+      });
+    });
+    el.querySelectorAll('.wxmap-tab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const card = btn.closest('.wxmap-card');
+        const key = btn.getAttribute('data-key');
+        card.querySelectorAll('.wxmap-tab').forEach(b => b.classList.toggle('active', b === btn));
+        const loaded = card.querySelector('.wxmap-frame iframe');
+        if (loaded) mount(card, key, btn.getAttribute('data-overlay'));
+      });
+    });
+    window.__wxMap = null;
+  }
 }
 
 // 单个时间点 → 北京时间文本 (C/K 系列本身即 BJT; A/E/... 系列为 UTC)
