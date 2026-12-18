@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="AvBrief">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0a0e14">
-<meta name="app-build" content="2026-12-18-55">
+<meta name="app-build" content="2026-12-18-57">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
@@ -3817,7 +3817,19 @@ function renderResult(data) {
   }
 
   // 区域(FIR)通告：起降场所属 FIR 的航路/空域通告（仅列 MED 及以上）
-  for (const fd of (data.fir_notams || [])) {
+  for (const fdRaw of (data.fir_notams || [])) {
+    // 兜底：时段外(folded)的通告不应再出现在生效列表/风险摘要里
+    // （旧版服务端可能把同一批通告同时留在 med/low，以 folded 为准剔除）
+    let fd = fdRaw;
+    const foldedIds = new Set((fdRaw.folded || []).map(n => n && n.id).filter(Boolean));
+    if (foldedIds.size) {
+      const keep = arr => (arr || []).filter(n => !n || !foldedIds.has(n.id));
+      fd = Object.assign({}, fdRaw, {
+        high: keep(fdRaw.high), med: keep(fdRaw.med),
+        gnd_check: keep(fdRaw.gnd_check), check_time: keep(fdRaw.check_time),
+        low: keep(fdRaw.low),
+      });
+    }
     for (const n of (fd.high || []).concat(fd.med || [], fd.gnd_check || [], fd.check_time || [], fd.low || [])) {
       const s = summarizeArea(n);
       if (s) n.ai_summary = s;
@@ -3993,12 +4005,12 @@ function renderNotamSection(notamData, icao, name) {
     return escapeHtml(s) + (formatValidity(n) ? ' | ' + escapeHtml(formatValidity(n)) : '');
   };
   // 每条通告：点击展开/收起 E) 原文；并记录该机场本次航班时间窗（关闭时段比对用）
-  const notamRow = (n, level, fallback) => {
+  const notamRow = (n, level, fallback, note) => {
     n._fw = CURRENT_FW[icao] || null;
     const cls = lineCls(level);
     const raw = n.desc ? `<div class="notam-raw">${escapeHtml(n.desc)}</div>` : '';
     return `<div class="section-line ${cls} notam-row" title="点击查看原文" onclick="toggleNotamRaw(this)">` +
-      `${tagHtml(level)}${escapeHtml(n.id)} | ${notamSum(n, fallback)}` +
+      `${tagHtml(level)}${escapeHtml(n.id)} | ${note ? escapeHtml(note) + ' · ' : ''}${notamSum(n, fallback)}` +
       `${raw ? '<span class="raw-mark">原文 ▸</span>' : ''}${raw}</div>`;
   };
   for (const n of (notamData.high || [])) h += notamRow(n, 'HIGH', summarizeMed);
@@ -4017,14 +4029,14 @@ function renderNotamSection(notamData, icao, name) {
   } else {
     for (const n of lowItems) h += notamRow(n, 'LOW', summarizeLow);
   }
-  // ── 时间无关通告: 不在本次航班时段(起飞前1h~落地后3h)内生效 → 默认折叠 ──
+  // ── 时间无关通告: 时段(D)与本次航班窗口不相交 → 已排除，不计入风险 ──
   const folded = notamData.folded || [];
   if (folded.length) {
-    h += `<details class="fold-sec"><summary>时间无关通告 · 不在本次航班时段(起飞前1h~落地后3h) <span class="count">${folded.length}条</span></summary>`;
+    h += `<details class="fold-sec"><summary>时段外通告 · 生效时段与本次航班窗口（起飞前1h~落地后3h）不相交，已排除不计入风险 <span class="count">${folded.length}条</span>（时段为北京时间，原文 D) 为 UTC）</summary>`;
     for (const n of folded) {
       const cat = n.cat || 'LOW';
       const fallback = cat === 'MED' ? summarizeMed : (cat === 'GND CHECK' ? summarizeGnd : summarizeLow);
-      h += notamRow(n, cat, fallback);
+      h += notamRow(n, '时段外', fallback, `原判 ${cat}`);
     }
     h += `</details>`;
   }
