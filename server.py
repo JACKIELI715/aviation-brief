@@ -3183,7 +3183,12 @@ def apply_ai_judgments(brief, judgments):
                 if re.search(r'[\u4e00-\u9fff]', s):
                     n['ai_summary'] = s
         buckets = {'HIGH': [], 'MED': [], 'GND CHECK': [], 'CHECK TIME': [], 'LOW': []}
+        folded = []
         for n in active:
+            # 时段(D)与本航班窗口不相交 → 只进折叠区，不进 MED/low，也不进风险摘要
+            if n.get('timeIrrelevant'):
+                folded.append(n)
+                continue
             lvl = n.get('ai_level') or n.get('cat') or 'MED'
             buckets.get(lvl, buckets['MED']).append(n)
         fd['high'] = buckets['HIGH']
@@ -3191,6 +3196,7 @@ def apply_ai_judgments(brief, judgments):
         fd['gnd_check'] = buckets['GND CHECK']
         fd['check_time'] = buckets['CHECK TIME']
         fd['low'] = buckets['LOW']
+        fd['folded'] = folded
         shown = sum(len(buckets[k]) for k in ('HIGH', 'MED', 'GND CHECK', 'CHECK TIME'))
         fd['hidden_low'] = len(buckets['LOW'])
 
